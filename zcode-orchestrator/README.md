@@ -97,13 +97,34 @@ python zcode_runner.py toggle status
 模式开启后 Antigravity 的职责是写清规格、让 ZCode 实现，再亲自审查与运行测试；
 说「关闭 glm」即恢复 Antigravity 直接编码。完整流程见 [plugin/skills/glm/SKILL.md](plugin/skills/glm/SKILL.md)。
 
+## 实时会话进展与跟踪
+
+`zcode_runner.py run` 默认开启**实时轮次进展流**（输出到 `stderr`，不污染 `--json` 的 `stdout`）：
+
+- 每完成一轮模型调用，立即打印耗时、工具调用摘要（如 `Read(main.py)`、`Edit(test_all.py)`、`Bash(unittest)`）、Token 消耗与说明片段；
+- 单轮等待超过 `--heartbeat`（默认 20 秒）自动输出心跳；
+- 可加 `--progress-file <path>` 同步落盘，或加 `--no-progress` 关闭。
+
+也可随时用 `watch` 子命令查看或实时跟踪会话进展：
+
+```bash
+# 查看最近一次会话的每轮工具调用与累计 Token
+python zcode_runner.py watch
+
+# 实时跟踪（类似 tail -f）
+python zcode_runner.py watch -f
+
+# 查看指定会话的 JSON 明细
+python zcode_runner.py watch --session sess_xxxx --json
+```
+
 ## 文件说明
 
 ```
 zcode-orchestrator/
 ├── config.example.json     # 配置模板（仅占位符）
 ├── deploy.py               # 本地 / 远程部署
-├── zcode_runner.py         # 调度器：run / doctor / toggle
+├── zcode_runner.py         # 调度器：run / watch / doctor / toggle
 └── plugin/                 # Antigravity 插件（plugin.json + /glm 技能）
 ```
 

@@ -272,5 +272,101 @@ class RepoSecurityTests(unittest.TestCase):
             self.assertIn(pattern, text.splitlines())
 
 
+class RunnerLiveProgressTests(unittest.TestCase):
+    def test_format_rollout_turn_and_tool_summary(self):
+        entry = {
+            "durationMs": 6200,
+            "response": {
+                "toolCalls": [
+                    {"toolName": "Read", "input": {"file_path": "/workspace/app/main.py"}},
+                    {"toolName": "Bash", "input": {"command": "python -m unittest discover -s tests -v"}},
+                ],
+                "usage": {"inputTokens": 27800, "cacheReadTokens": 12000, "outputTokens": 322},
+                "text": "正在检查现有测试并准备修复问题。",
+            },
+        }
+        line, usage = zcode_runner.format_rollout_turn(entry, turn_idx=2, elapsed_sec=65, label="GLM-5.4")
+        self.assertIn("[GLM-5.4 | 01:05] Turn #2 (6.2s)", line)
+        self.assertIn("Read(main.py)", line)
+        self.assertIn("Bash(python -m unittest", line)
+        self.assertIn("in=27.8k(cache=12.0k) out=322", line)
+        self.assertIn("正在检查现有测试", line)
+        self.assertEqual(usage, {"input": 27800, "output": 322, "cache_read": 12000})
+
+    def test_live_progress_watcher_tails_new_rollout_file(self):
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as td:
+            rollout_dir = Path(td)
+            prog_file = Path(td) / "progress.log"
+            # Existing old session should be ignored
+            (rollout_dir / "model-io-sess_old.jsonl").write_text('{"durationMs":1000}\n', encoding="utf-8")
+
+            watcher = zcode_runner.LiveProgressWatcher(
+                model_label="GLM-5.4",
+                provider_id="bigmodel-api-primary",
+                rollout_dir=rollout_dir,
+                progress_file=str(prog_file),
+                poll_interval=0.05,
+                stream=buf,
+            )
+            watcher._snapshot()
+            watcher._emit("[GLM-5.4 | 00:00] 已派发任务 -> bigmodel-api-primary")
+
+            new_file = rollout_dir / "model-io-sess_new123.jsonl"
+            new_file.write_text(
+                json.dumps(
+                    {
+                        "durationMs": 3100,
+                        "response": {
+                            "toolCalls": [{"toolName": "Edit", "input": {"file_path": "demo.py"}}],
+                            "usage": {"inputTokens": 1500, "cacheReadTokens": 500, "outputTokens": 120},
+                            "text": "已修改 demo.py",
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            watcher.poll_once()
+
+            out = buf.getvalue()
+            self.assertIn("sess_new123", out)
+            self.assertIn("Turn #1 (3.1s)", out)
+            self.assertIn("Edit(demo.py)", out)
+            self.assertEqual(watcher.turns, 1)
+            self.assertEqual(watcher.total_in, 1500)
+            self.assertEqual(watcher.total_out, 120)
+            self.assertIn("Edit(demo.py)", prog_file.read_text(encoding="utf-8"))
+
+    def test_watch_subcommand_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            zcode_home = Path(td)
+            rollout_dir = zcode_home / "cli" / "rollout"
+            rollout_dir.mkdir(parents=True)
+            (rollout_dir / "model-io-sess_demo.jsonl").write_text(
+                json.dumps(
+                    {
+                        "model": {"providerId": "bigmodel-api-primary", "modelId": "GLM-5.4"},
+                        "durationMs": 2500,
+                        "response": {
+                            "toolCalls": [{"toolName": "Write", "input": {"file_path": "hello.py"}}],
+                            "usage": {"inputTokens": 2000, "cacheReadTokens": 800, "outputTokens": 200},
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            ns = zcode_runner.build_parser().parse_args(["watch", "--session", "sess_demo", "--json"])
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"ZCODE_HOME": str(zcode_home)}), contextlib.redirect_stdout(buf):
+                rc = zcode_runner.cmd_watch(ns)
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["sessionId"], "sess_demo")
+            self.assertEqual(data["turns"], 1)
+            self.assertEqual(data["total_usage"]["totalTokens"], 2200)
+
+
 if __name__ == "__main__":
     unittest.main()

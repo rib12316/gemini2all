@@ -60,19 +60,23 @@ description: >-
    python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py doctor
    ```
    （Windows 下用 `python`。）若远端未部署运行时，提示用户在本地执行 `python deploy.py remote --ssh <host>` 同步。
-2. **派发子任务**：
+2. **派发子任务（带实时进展输出）**：
    将清晰的规格、目标文件、禁止事项和自测命令写入任务提示词文件，然后调用：
    ```bash
    python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py run \
      --cwd "<工作区绝对路径>" \
      --prompt-file "<任务提示词文件路径>" \
      --attach "<可选：设计文档路径>" \
+     --progress-file "<临时进展日志路径，如 /tmp/glm-progress.log>" \
      --mode yolo \
-     --reasoning high \
+     --reasoning low \
      --json
    ```
-   - 复杂核心算法/疑难 Bug 可加 `--reasoning max`。
-   - 从 JSON 返回值中记录 `sessionId`、`provider` 和 `response`。
+   - **推理等级建议**：常规功能开发、文档、单元测试推荐 `--reasoning low`（速度快、省额度）；复杂核心算法或疑难 Bug 再开 `--reasoning high` 或 `--reasoning max`。
+   - **实时进展可见性（避免让用户空等）**：
+     - `zcode_runner.py run` 默认每完成一轮模型调用都会往 `stderr` 和 `--progress-file` 实时写入简洁进展（轮次、耗时、调用了哪些 `Read/Write/Edit/Bash` 工具、Token 消耗与说明摘要），单轮超过 20 秒自动打心跳。
+     - 后台运行超过 ~25–30 秒时，Antigravity 可通过读取 `--progress-file` 或运行 `zcode_runner.py watch` 简要向用户同步当前进展，并配合 `update_focus` / `update_steps` 让用户实时看到执行状态。
+   - 从 JSON 返回值中记录 `sessionId`、`provider`、`usage`（Token 消耗）和 `response`。
 3. **分工纪律**：在 GLM 协作模式开启期间，**不要绕过 ZCode 自己把整块代码写完**；你的职责是把任务规格写透、让 ZCode GLM-5.4 动手实现，然后你做严格审查与验收。
 
 ### 阶段 4：代码审查、测试验收与定向返工（Antigravity 主导）
@@ -89,4 +93,4 @@ description: >-
        --mode yolo \
        --json
      ```
-3. 所有检查通过后，向用户汇报：完成了哪些任务、使用了哪个主机/模型（`host` / `provider`）、关键改动文件、以及实际验证结果。
+3. 所有检查通过后，向用户汇报：完成了哪些任务、使用了哪个主机/模型（`host` / `provider`）、关键改动文件、验证结果，以及本次 GLM-5.4 的 **Token 消耗摘要**（`inputTokens` / `cacheReadTokens` / `outputTokens` / `modelRequestCount`）。

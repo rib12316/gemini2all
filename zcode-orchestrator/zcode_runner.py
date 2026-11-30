@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -349,6 +350,238 @@ def parse_zcode_json(stdout: str) -> dict | None:
     return None
 
 
+def get_rollout_dir() -> Path:
+    zcode_home = os.environ.get("ZCODE_HOME")
+    base = Path(zcode_home).expanduser() if zcode_home else (Path.home() / ".zcode")
+    return base / "cli" / "rollout"
+
+
+def format_tokens(count: int) -> str:
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.2f}M"
+    if count >= 1_000:
+        return f"{count / 1_000:.1f}k"
+    return str(count)
+
+
+def format_elapsed(seconds: float) -> str:
+    total = max(0, int(seconds))
+    mins, secs = divmod(total, 60)
+    return f"{mins:02d}:{secs:02d}"
+
+
+def summarize_tool_calls(tool_calls: list[dict], max_items: int = 5) -> str:
+    if not tool_calls:
+        return "final-reply"
+    items: list[str] = []
+    for tc in tool_calls[:max_items]:
+        if not isinstance(tc, dict):
+            continue
+        name = str(tc.get("toolName") or tc.get("name") or "tool")
+        inp = tc.get("input") or tc.get("args") or {}
+        target = ""
+        if isinstance(inp, dict):
+            fp = inp.get("file_path") or inp.get("path")
+            if fp:
+                target = Path(str(fp)).name
+            elif inp.get("command"):
+                cmd_s = " ".join(str(inp["command"]).split())
+                target = cmd_s[:42] + ("…" if len(cmd_s) > 42 else "")
+            elif inp.get("pattern"):
+                target = str(inp["pattern"])[:32]
+        items.append(f"{name}({target})" if target else name)
+    if len(tool_calls) > max_items:
+        items.append(f"+{len(tool_calls) - max_items} more")
+    return ", ".join(items)
+
+
+def extract_rollout_usage(entry: dict) -> dict[str, int]:
+    resp = entry.get("response") if isinstance(entry.get("response"), dict) else {}
+    u = resp.get("usage") or entry.get("usage") or {}
+    if not u and isinstance(resp.get("body"), dict):
+        u = resp["body"].get("usage") or {}
+    if not isinstance(u, dict):
+        u = {}
+    return {
+        "input": int(u.get("inputTokens", u.get("input_tokens", 0)) or 0),
+        "output": int(u.get("outputTokens", u.get("output_tokens", 0)) or 0),
+        "cache_read": int(u.get("cacheReadTokens", u.get("cache_read_input_tokens", 0)) or 0),
+    }
+
+
+def format_rollout_turn(
+    entry: dict,
+    turn_idx: int,
+    elapsed_sec: float | None = None,
+    label: str = "GLM-5.4",
+) -> tuple[str, dict[str, int]]:
+    resp = entry.get("response") if isinstance(entry.get("response"), dict) else {}
+    dur_ms = int(entry.get("durationMs") or 0)
+    tools_str = summarize_tool_calls(resp.get("toolCalls") or [])
+    usage = extract_rollout_usage(entry)
+
+    prefix = f"[{label} | {format_elapsed(elapsed_sec)}]" if elapsed_sec is not None else f"[{label}]"
+    tok_str = (
+        f"in={format_tokens(usage['input'])}"
+        f"(cache={format_tokens(usage['cache_read'])}) "
+        f"out={format_tokens(usage['output'])}"
+    )
+    line = f"{prefix} Turn #{turn_idx} ({dur_ms / 1000:.1f}s) | {tools_str} | tok: {tok_str}"
+    note = " ".join(str(resp.get("text") or "").split())
+    if note:
+        snippet = note[:110] + ("…" if len(note) > 110 else "")
+        line += f"\n    └─ {snippet}"
+    return line, usage
+
+
+class LiveProgressWatcher:
+    """Tails ZCode's rollout JSONL in real time and emits compact turn progress to stderr."""
+
+    def __init__(
+        self,
+        model_label: str,
+        provider_id: str,
+        resume: str | None = None,
+        rollout_dir: Path | None = None,
+        progress_file: str | None = None,
+        heartbeat_sec: int = 20,
+        poll_interval: float = 0.8,
+        stream=None,
+    ):
+        self.model_label = model_label
+        self.provider_id = provider_id
+        self.resume = resume
+        self.rollout_dir = rollout_dir or get_rollout_dir()
+        self.progress_file = Path(progress_file).expanduser() if progress_file else None
+        self.heartbeat_sec = max(5, int(heartbeat_sec))
+        self.poll_interval = poll_interval
+        self.stream = stream if stream is not None else sys.stderr
+
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._started_at = time.time()
+        self._last_emit = self._started_at
+        self._target_file: Path | None = None
+        self._initial_files: set[str] = set()
+        self._seen_lines = 0
+        self.turns = 0
+        self.total_in = 0
+        self.total_out = 0
+        self.total_cache = 0
+        self.session_id: str | None = resume
+
+    def _emit(self, message: str) -> None:
+        self._last_emit = time.time()
+        try:
+            print(message, file=self.stream, flush=True)
+        except OSError:
+            pass
+        if self.progress_file:
+            try:
+                self.progress_file.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.progress_file, "a", encoding="utf-8") as fh:
+                    fh.write(message + "\n")
+            except OSError:
+                pass
+
+    def _snapshot(self) -> None:
+        if self.resume:
+            cand = self.rollout_dir / f"model-io-{self.resume}.jsonl"
+            self._target_file = cand
+            if cand.is_file():
+                try:
+                    self._seen_lines = len(cand.read_text(encoding="utf-8", errors="replace").splitlines())
+                except OSError:
+                    self._seen_lines = 0
+        elif self.rollout_dir.is_dir():
+            self._initial_files = {p.name for p in self.rollout_dir.glob("model-io-sess_*.jsonl")}
+
+    def _discover_target(self) -> None:
+        if self._target_file is not None or not self.rollout_dir.is_dir():
+            return
+        newest: Path | None = None
+        newest_mtime = 0.0
+        for p in self.rollout_dir.glob("model-io-sess_*.jsonl"):
+            if p.name in self._initial_files:
+                continue
+            try:
+                mt = p.stat().st_mtime
+            except OSError:
+                continue
+            if mt >= self._started_at - 2.0 and mt >= newest_mtime:
+                newest = p
+                newest_mtime = mt
+        if newest is not None:
+            self._target_file = newest
+            m_sid = newest.name.removeprefix("model-io-").removesuffix(".jsonl")
+            self.session_id = m_sid
+            self._emit(
+                f"[{self.model_label} | {format_elapsed(time.time() - self._started_at)}] "
+                f"会话已建立: {m_sid} (provider={self.provider_id})"
+            )
+
+    def poll_once(self) -> None:
+        self._discover_target()
+        if not self._target_file or not self._target_file.is_file():
+            return
+        try:
+            raw_lines = self._target_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return
+        if len(raw_lines) <= self._seen_lines:
+            return
+        for raw in raw_lines[self._seen_lines:]:
+            raw = raw.strip()
+            if not raw:
+                self._seen_lines += 1
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                # Line may still be mid-write; retry on next poll
+                break
+            self._seen_lines += 1
+            self.turns += 1
+            msg, usage = format_rollout_turn(
+                entry,
+                turn_idx=self.turns,
+                elapsed_sec=time.time() - self._started_at,
+                label=self.model_label,
+            )
+            self.total_in += usage["input"]
+            self.total_out += usage["output"]
+            self.total_cache += usage["cache_read"]
+            self._emit(msg)
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.poll_interval):
+            self.poll_once()
+            now = time.time()
+            if now - self._last_emit >= self.heartbeat_sec:
+                self._emit(
+                    f"[{self.model_label} | {format_elapsed(now - self._started_at)}] "
+                    f"正在思考/执行中... (已完成 {self.turns} 轮, "
+                    f"累计 in={format_tokens(self.total_in)} out={format_tokens(self.total_out)})"
+                )
+
+    def start(self) -> None:
+        self._started_at = time.time()
+        self._last_emit = self._started_at
+        self._snapshot()
+        self._emit(
+            f"[{self.model_label} | 00:00] 已派发任务 -> {self.provider_id}"
+            + (f" (resume={self.resume})" if self.resume else "")
+        )
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        self.poll_once()
+
+
 def run_once(
     runtime: dict,
     providers: list[dict],
@@ -362,6 +595,9 @@ def run_once(
     resume: str | None,
     cont: bool,
     timeout: int,
+    show_progress: bool = False,
+    progress_file: str | None = None,
+    heartbeat_sec: int = 20,
 ) -> tuple[int, str, str, dict | None]:
     cfg_payload = build_personal_provider_config(
         providers=providers,
@@ -371,6 +607,7 @@ def run_once(
     )
 
     fd, tmp_path = tempfile.mkstemp(prefix="zcode-provider-", suffix=".json")
+    watcher: LiveProgressWatcher | None = None
     try:
         if os.name != "nt":
             os.chmod(tmp_path, 0o600)
@@ -400,20 +637,39 @@ def run_once(
         for att in attachments:
             cmd += ["--attach", str(Path(att).expanduser().resolve())]
 
-        proc = subprocess.run(
+        if show_progress:
+            watcher = LiveProgressWatcher(
+                model_label=model,
+                provider_id=active_provider["id"],
+                resume=resume,
+                progress_file=progress_file,
+                heartbeat_sec=heartbeat_sec,
+            )
+            watcher.start()
+
+        proc = subprocess.Popen(
             cmd,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
             env=env,
         )
-        stdout = redact_secrets(proc.stdout or "", providers)
-        stderr = redact_secrets(proc.stderr or "", providers)
+        try:
+            raw_out, raw_err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+
+        stdout = redact_secrets(raw_out or "", providers)
+        stderr = redact_secrets(raw_err or "", providers)
         parsed = parse_zcode_json(stdout)
         return proc.returncode, stdout, stderr, parsed
     finally:
+        if watcher is not None:
+            watcher.stop()
         try:
             Path(tmp_path).unlink(missing_ok=True)
         except OSError:
@@ -613,6 +869,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                 resume=args.resume,
                 cont=args.cont,
                 timeout=timeout,
+                show_progress=not args.no_progress,
+                progress_file=args.progress_file,
+                heartbeat_sec=args.heartbeat,
             )
         except subprocess.TimeoutExpired:
             rc, stdout, stderr, parsed = 124, "", f"Execution timed out after {timeout}s", None
@@ -662,6 +921,120 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if last_rc == 0 else (last_rc or 1)
 
 
+def cmd_watch(args: argparse.Namespace) -> int:
+    rollout_dir = get_rollout_dir()
+    if not rollout_dir.is_dir():
+        print(f"未找到 ZCode 会话日志目录: {rollout_dir}", file=sys.stderr)
+        return 1
+
+    if args.session:
+        target = rollout_dir / f"model-io-{args.session}.jsonl"
+        if not target.is_file():
+            print(f"未找到指定会话日志: {target}", file=sys.stderr)
+            return 1
+    else:
+        files = sorted(
+            rollout_dir.glob("model-io-sess_*.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if not files:
+            print("当前没有任何 ZCode 会话记录。", file=sys.stderr)
+            return 1
+        target = files[0]
+
+    sid = target.name.removeprefix("model-io-").removesuffix(".jsonl")
+    seen = 0
+    total_in = total_out = total_cache = 0
+    turns_out = []
+
+    def dump_new(limit_tail: int | None = None) -> None:
+        nonlocal seen, total_in, total_out, total_cache
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        new_slice = lines[seen:]
+        if limit_tail and seen == 0 and len(new_slice) > limit_tail:
+            # Accumulate skipped turns into totals before printing tail
+            for raw in new_slice[:-limit_tail]:
+                try:
+                    u = extract_rollout_usage(json.loads(raw))
+                    total_in += u["input"]
+                    total_out += u["output"]
+                    total_cache += u["cache_read"]
+                except ValueError:
+                    pass
+                seen += 1
+            new_slice = new_slice[-limit_tail:]
+
+        for raw in new_slice:
+            raw = raw.strip()
+            if not raw:
+                seen += 1
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                break
+            seen += 1
+            m_info = entry.get("model") if isinstance(entry.get("model"), dict) else {}
+            label = str(m_info.get("modelId") or "GLM-5.4")
+            msg, u = format_rollout_turn(entry, turn_idx=seen, label=label)
+            total_in += u["input"]
+            total_out += u["output"]
+            total_cache += u["cache_read"]
+            if args.json:
+                turns_out.append(
+                    {
+                        "turn": seen,
+                        "provider": m_info.get("providerId"),
+                        "model": label,
+                        "durationMs": entry.get("durationMs"),
+                        "tools": summarize_tool_calls((entry.get("response") or {}).get("toolCalls") or []),
+                        "usage": u,
+                    }
+                )
+            else:
+                print(msg, flush=True)
+
+    if not args.json:
+        print(f"=== ZCode 会话进展: {sid} ===")
+    dump_new(limit_tail=args.tail)
+
+    if args.follow and not args.json:
+        print("(持续监听中，按 Ctrl+C 退出...)", flush=True)
+        try:
+            while True:
+                time.sleep(1.0)
+                dump_new()
+        except KeyboardInterrupt:
+            pass
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "sessionId": sid,
+                    "turns": seen,
+                    "total_usage": {
+                        "inputTokens": total_in,
+                        "cacheReadTokens": total_cache,
+                        "outputTokens": total_out,
+                        "totalTokens": total_in + total_out,
+                    },
+                    "history": turns_out,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        print(
+            f"--- 累计 {seen} 轮 | in={format_tokens(total_in)} "
+            f"(cache={format_tokens(total_cache)}) | out={format_tokens(total_out)} "
+            f"| total={format_tokens(total_in + total_out)} ---"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zcode_runner.py",
@@ -682,9 +1055,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--resume", help="续接指定 ZCode sessionId (sess_...)")
     p_run.add_argument("-c", "--continue", dest="cont", action="store_true", help="续接当前目录最近会话")
     p_run.add_argument("--timeout", type=int, help="超时时间（秒，默认 600）")
+    p_run.add_argument("--no-progress", action="store_true", help="关闭 stderr 实时轮次进展输出")
+    p_run.add_argument("--progress-file", help="将实时轮次进展同步写入指定日志文件")
+    p_run.add_argument("--heartbeat", type=int, default=20, help="长轮次心跳提示间隔（秒，默认 20）")
     p_run.add_argument("--ssh", help="可选：显式通过 SSH 转发到指定远程主机执行")
     p_run.add_argument("--json", action="store_true", help="输出结构化 JSON")
     p_run.set_defaults(func=cmd_run)
+
+    p_watch = sub.add_parser("watch", help="查看或实时跟踪 ZCode 会话的每轮工具调用与 Token 进展")
+    p_watch.add_argument("--session", help="指定 sessionId (sess_...)，默认查看最近一次会话")
+    p_watch.add_argument("--tail", type=int, default=20, help="最多显示最近 N 轮（默认 20）")
+    p_watch.add_argument("-f", "--follow", action="store_true", help="持续跟踪实时进展（类似 tail -f）")
+    p_watch.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    p_watch.set_defaults(func=cmd_watch)
 
     p_doc = sub.add_parser("doctor", help="检查当前机器（本地/远程）ZCode 运行时与模型配置")
     p_doc.add_argument("--live", action="store_true", help="执行真实 GLM-5.4 连通性测试（逐个测试主备 Key）")
