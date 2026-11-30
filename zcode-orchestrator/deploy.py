@@ -128,14 +128,22 @@ def build_tar_bytes(files: list[tuple[Path, str]]) -> bytes:
     return buf.getvalue()
 
 
-def deploy_remote(ssh_host: str, sync_runtime: bool, live_test: bool) -> int:
+def deploy_remote(
+    ssh_host: str,
+    sync_runtime: bool,
+    live_test: bool,
+    auto_install_node: bool = True,
+) -> int:
     print(f"[远程部署] 目标 SSH 主机: {ssh_host}")
 
-    # 1. Check basic connectivity & remote python3/node/zcode
+    # 1. Check basic connectivity & remote python3/node(>=24)/zcode
     probe_script = (
         "echo HOST=$(hostname); "
+        "echo ARCH=$(uname -m); "
         "echo PY=$(command -v python3 || true); "
-        "echo NODE=$(command -v node || ls -1 ~/.nvm/versions/node/*/bin/node 2>/dev/null | tail -n1 || true); "
+        "NODE_BIN=$(command -v node || ls -1 ~/.local/bin/node ~/.nvm/versions/node/*/bin/node 2>/dev/null | head -n1 || true); "
+        "echo NODE=$NODE_BIN; "
+        "if [ -n \"$NODE_BIN\" ]; then echo NODE_VER=$($NODE_BIN -v 2>/dev/null || true); else echo NODE_VER=; fi; "
         "echo ZCODE=$(command -v zcode || true); "
         "echo RUNTIME=$([ -f ~/.local/share/zcode-runtime/zcode.cjs ] && echo yes || echo no)"
     )
@@ -152,9 +160,11 @@ def deploy_remote(ssh_host: str, sync_runtime: bool, live_test: bool) -> int:
         if "=" in line:
             k, v = line.split("=", 1)
             info[k.strip()] = v.strip()
-    print(f"[探测] 远端主机={info.get('HOST')} | python3={info.get('PY') or 'MISSING'} | "
-          f"node={info.get('NODE') or 'MISSING'} | zcode={info.get('ZCODE') or '未安装'} | "
-          f"runtime_cjs={info.get('RUNTIME')}")
+    print(
+        f"[探测] 远端主机={info.get('HOST')} ({info.get('ARCH')}) | python3={info.get('PY') or 'MISSING'} | "
+        f"node={info.get('NODE') or 'MISSING'} ({info.get('NODE_VER') or '-'}) | "
+        f"zcode={info.get('ZCODE') or '未安装'} | runtime_cjs={info.get('RUNTIME')}"
+    )
 
     # 2. Pack plugin + runner + config + builtin json
     cjs_path, builtin_path = find_local_zcode_assets()
@@ -207,11 +217,49 @@ def deploy_remote(ssh_host: str, sync_runtime: bool, live_test: bool) -> int:
                 return up_rt.returncode
             print("[OK] 已同步 zcode.cjs 运行时到远端 ~/.local/share/zcode-runtime/")
 
-    if not info.get("NODE") and not info.get("ZCODE"):
-        print("\n[注意] 远端未检测到 Node.js (>= 20)。请在远端终端运行以下命令安装 Node 22：")
-        print("  curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash && "
-              "source ~/.nvm/nvm.sh && nvm install 22")
-        return 1
+    def _node_major(ver: str) -> int:
+        v = ver.strip().lstrip("v")
+        try:
+            return int(v.split(".", 1)[0])
+        except ValueError:
+            return 0
+
+    need_node = not info.get("ZCODE") and _node_major(info.get("NODE_VER", "")) < 24
+    if need_node:
+        if not auto_install_node:
+            print(
+                f"\n[注意] 远端 Node.js 版本不足（当前: {info.get('NODE_VER') or '未安装'}，zcode.cjs 需要 Node >= 24）。"
+                "请手动安装 Node 24 或去掉 --no-install-node 重跑。",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"\n[安装] 远端需要 Node.js >= 24（当前: {info.get('NODE_VER') or '未安装'}），正在自动安装 Node 24 LTS ({info.get('ARCH')})...")
+        install_node_script = (
+            "set -e\n"
+            "ARCH=$(uname -m)\n"
+            "case \"$ARCH\" in\n"
+            "  x86_64) NARCH=\"x64\" ;;\n"
+            "  aarch64|arm64) NARCH=\"arm64\" ;;\n"
+            "  *) echo \"Unsupported arch: $ARCH\"; exit 1 ;;\n"
+            "esac\n"
+            "VER=$(curl -fsSL https://npmmirror.com/mirrors/node/index.json | python3 -c "
+            "\"import sys,json; data=json.load(sys.stdin); print(next(x['version'] for x in data if x['version'].startswith('v24.')))\")\n"
+            "TAR=\"node-${VER}-linux-${NARCH}.tar.xz\"\n"
+            "echo \"Downloading ${TAR}...\"\n"
+            "curl -fSL --connect-timeout 15 --max-time 180 -o \"/tmp/${TAR}\" \"https://npmmirror.com/mirrors/node/${VER}/${TAR}\" "
+            "|| curl -fSL --connect-timeout 15 --max-time 180 -o \"/tmp/${TAR}\" \"https://nodejs.org/dist/${VER}/${TAR}\"\n"
+            "rm -rf ~/.local/node-dist && mkdir -p ~/.local/node-dist ~/.local/bin\n"
+            "tar -xJf \"/tmp/${TAR}\" -C ~/.local/node-dist --strip-components=1\n"
+            "rm -f \"/tmp/${TAR}\" ~/.zcode/cli/db/db.sqlite*\n"
+            "ln -sf ~/.local/node-dist/bin/node ~/.local/bin/node\n"
+            "ln -sf ~/.local/node-dist/bin/npm ~/.local/bin/npm\n"
+            "ln -sf ~/.local/node-dist/bin/npx ~/.local/bin/npx\n"
+            "echo \"Installed Node: $(~/.local/bin/node -v)\"\n"
+        )
+        inst = subprocess.run(["ssh", ssh_host, install_node_script])
+        if inst.returncode != 0:
+            print("[失败] 远端自动安装 Node 24 失败，请检查远端网络或代理。", file=sys.stderr)
+            return inst.returncode
 
     # 4. Run remote doctor check
     live_flag = " --live" if live_test else ""
@@ -238,9 +286,10 @@ def main() -> int:
     p_loc = sub.add_parser("local", help="部署到本机全局 Antigravity 插件目录（App & IDE 共用）")
     p_loc.add_argument("--live", action="store_true", help="部署后执行 GLM-5.4 真实连通性测试")
 
-    p_rem = sub.add_parser("remote", help="一键部署到远程 SSH 服务器（含便携 ZCode 运行时）")
+    p_rem = sub.add_parser("remote", help="一键部署到远程 SSH 服务器（含便携 ZCode 运行时与 Node 24 自动安装）")
     p_rem.add_argument("--ssh", required=True, help="~/.ssh/config 中的主机别名，例如 dev-remote")
     p_rem.add_argument("--no-sync-runtime", action="store_true", help="不上传本机 zcode.cjs（远端已自行装好 zcode 时可用）")
+    p_rem.add_argument("--no-install-node", action="store_true", help="跳过远端自动安装 Node.js 24")
     p_rem.add_argument("--live", action="store_true", help="部署后在远端执行 GLM-5.4 真实连通性测试")
 
     args = parser.parse_args()
@@ -249,7 +298,12 @@ def main() -> int:
         return rc
     if args.target == "local":
         return deploy_local(live_test=args.live)
-    return deploy_remote(args.ssh, sync_runtime=not args.no_sync_runtime, live_test=args.live)
+    return deploy_remote(
+        args.ssh,
+        sync_runtime=not args.no_sync_runtime,
+        live_test=args.live,
+        auto_install_node=not args.no_install_node,
+    )
 
 
 if __name__ == "__main__":

@@ -30,7 +30,7 @@
 1. **建隧道**：`ssh-tunnel/tunnel.py` 用平台临时 `ssh -J` 命令建立长连接，本地得到 `dev-remote`（`127.0.0.1:22222`），远端得到 `127.0.0.1:7897` 代理。
 2. **连远端**：Antigravity IDE 通过 Remote-SSH 连接 `dev-remote` 打开项目。
 3. **部署插件**：`zcode-orchestrator/deploy.py remote --ssh dev-remote` 把 `/glm` 技能、调度脚本、配置（含主备 Key）和便携 ZCode 运行时同步到远端。
-4. **协作开发**：Antigravity 做需求对齐与设计，按需开启 GLM 模式后由 `zcode_runner.py` 在**当前机器**驱动 ZCode GLM-5.4 编码，Antigravity 审查并跑测试，必要时凭 `sessionId` 定向返工。
+4. **极致省额度协作开发**：Antigravity 通过 `zcode_runner.py fanout --mode plan` 并行唤起 2–4 个 GLM-5.4 只读子 Agent 调研源码（双 Key 自动负载均衡），只读浓缩简报即可定架构；编码与跑测交给 GLM-5.4（带实时每轮进度流），Antigravity 专注审查与验收。
 
 两个模块相互独立：只在本地使用时无需隧道；只需代理/隧道时无需安装插件。
 

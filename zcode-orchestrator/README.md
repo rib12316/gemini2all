@@ -97,6 +97,24 @@ python zcode_runner.py toggle status
 模式开启后 Antigravity 的职责是写清规格、让 ZCode 实现，再亲自审查与运行测试；
 说「关闭 glm」即恢复 Antigravity 直接编码。完整流程见 [plugin/skills/glm/SKILL.md](plugin/skills/glm/SKILL.md)。
 
+## 并行多 GLM-5.4 子 Agent（`fanout` · 极致省 Gemini 额度）
+
+面对大型仓库或独立多模块时，一条命令并行唤起多个 GLM-5.4 子 Agent（默认自动在主备双 Key 之间轮询负载均衡，并发不互相挤占，遇 429 自动互备）：
+
+```bash
+# 并行只读调研（--mode plan --reasoning low）：Gemini 只需读浓缩简报，大幅节省 Gemini 额度
+python zcode_runner.py fanout \
+  --cwd /path/to/repo \
+  --task "架构调研::只读分析核心模块结构、入口与接口，输出不超过800字含文件路径和行号" \
+  --task "测试调研::只读分析测试体系、运行方式与薄弱点，输出不超过800字" \
+  --mode plan --reasoning low --max-workers 4 --out-dir ./tmp-reports --json
+
+# 也支持从 JSON 文件批量传入任务列表（可并行只读调研或并行修改互不冲突的模块）
+python zcode_runner.py fanout --cwd /path/to/repo --tasks-file tasks.json --json
+```
+
+`deploy.py remote` 会自动检测远端架构（`x64` / `aarch64`），若远端缺少 Node 24+ 将自动下载安装 Node 24 LTS 到 `~/.local/bin/node` 并完成 `doctor --live` 验收。
+
 ## 实时会话进展与跟踪
 
 `zcode_runner.py run` 默认开启**实时轮次进展流**（输出到 `stderr`，不污染 `--json` 的 `stdout`）：
@@ -124,7 +142,7 @@ python zcode_runner.py watch --session sess_xxxx --json
 zcode-orchestrator/
 ├── config.example.json     # 配置模板（仅占位符）
 ├── deploy.py               # 本地 / 远程部署
-├── zcode_runner.py         # 调度器：run / watch / doctor / toggle
+├── zcode_runner.py         # 调度器：run / fanout / watch / doctor / toggle
 └── plugin/                 # Antigravity 插件（plugin.json + /glm 技能）
 ```
 

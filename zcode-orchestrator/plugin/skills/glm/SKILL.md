@@ -3,94 +3,92 @@ name: glm
 description: >-
   OPT-IN ONLY — Never activate automatically on normal coding requests. Activate ONLY
   when the user explicitly invokes `/glm`, asks to turn on GLM / ZCode delegation mode
-  (e.g. "开启 glm", "用 glm5.4 做", "交给 zcode 实现"), or when the workspace contains a
-  `.glm-mode` marker file and the user requests implementation work. Coordinates a
-  two-tier workflow where Antigravity discusses technical details, designs the plan,
-  and reviews/verifies results, while delegating concrete coding tasks to ZCode (GLM-5.4)
-  on the active host (local Windows or remote SSH Linux).
+  (e.g. "开启 glm", "用 glm5.4 做", "交给 zcode 实现", "并行调研"), or when the workspace
+  contains a `.glm-mode` marker file and the user requests research/implementation work.
+  Maximizes Gemini quota savings by delegating codebase exploration (via parallel
+  multi-GLM-5.4 `fanout` subagents) and concrete coding execution to ZCode (GLM-5.4) on
+  the active host (local Windows or remote SSH Linux), while Antigravity focuses on
+  architecture, alignment, planning, and concise verification.
 ---
 
-# Antigravity + ZCode (GLM-5.4) 协作开发工作流
+# Antigravity + ZCode (GLM-5.4) 极致省额度协作工作流
 
-本技能实现「**Antigravity 架构师/验收官 + ZCode GLM-5.4 执行工程师**」的分工模式，且自动适配当前运行环境：
-- 本地打开 Antigravity → 直接调用**本机 Windows** 的 ZCode (GLM-5.4)
-- Antigravity 通过 Remote SSH 连接远程服务器 → 直接调用**该远程 Linux 服务器**上的 ZCode (GLM-5.4)
+本技能的核心目标是**最大化节省 Antigravity (Gemini) 额度**：
+- **Antigravity (Gemini)** 只做高价值、低轮次的工作：把控全局架构、与用户对齐需求与取舍、拆解子任务、基于浓缩报告做决策与最终验收；
+- **ZCode (GLM-5.4)** 承担高消耗的重体力活：**多子 Agent 并行读源码调研（`fanout --mode plan`）+ 具体编码/跑测/修 Bug（`run` / `fanout --mode yolo`）**；
+- **本地 / 远程自动适配**：本地打开 Antigravity 指挥本机 ZCode，SSH 连接远程服务器时自动指挥该服务器上的 ZCode。
 
 ## 开关规则（默认关闭）
 
 - **默认关闭**：普通对话不要擅自调用 `zcode_runner.py`。
 - **开启条件**：
-  1. 用户显式输入 `/glm` 或明确要求开启 GLM / ZCode 分工模式；或
-  2. 当前项目根目录存在 `.glm-mode` 文件且用户提出开发/改动任务。
-- **关闭条件**：用户说「关闭 glm」「退出 glm 模式」「后面你自己写」时，立即停止委派给 ZCode，恢复 Antigravity 直接编码。
+  1. 用户显式输入 `/glm` 或明确要求开启 GLM / ZCode 分工或并行调研模式；或
+  2. 当前项目根目录存在 `.glm-mode` 文件且用户提出调研/开发任务。
+- **关闭条件**：用户说「关闭 glm」「退出 glm 模式」「后面你自己写」时，立即恢复 Antigravity 直接执行。
 
 ---
 
 ## 调度脚本定位
 
-脚本随本插件一起安装（本地与远程路径一致）：
-- 脚本路径：`~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py`
-  （或本技能相对路径 `../../scripts/zcode_runner.py` / `scripts/zcode_runner.py`）
-- 配置文件：`~/.gemini/config/plugins/zcode-glm-delegator/config.json`（已内置主备 BigModel API Key 自动切换与默认 `GLM-5.4`）
-
-运行命令：
 - Linux / macOS（远程 SSH）：`python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py ...`
 - Windows（本地）：`python "%USERPROFILE%\.gemini\config\plugins\zcode-glm-delegator\scripts\zcode_runner.py" ...`
+- 内置双 BigModel Key 自动负载均衡（`fanout` 默认开启）与 429 自动互备切换（超时 `rc=124` 不误切）。
 
 ---
 
-## 标准 4 阶段协作流程
+## 极致省 Gemini 额度的 4 阶段协作流程
 
-### 阶段 1：需求对齐与技术细节确认（Antigravity 主导）
-1. 先阅读相关代码、目录结构与约束，掌握上下文。
-2. 与用户讨论并敲定关键技术细节：架构边界、数据结构、接口契约、依赖/性能要求、验收标准。
-3. 存在歧义时先向用户澄清，不要盲目把模糊需求直接甩给 ZCode。
-
-### 阶段 2：设计开发计划与任务拆解（Antigravity 主导）
-1. 输出清晰的开发计划：
-   - 改动范围（涉及哪些文件/模块）
-   - 拆分为粒度适中、可独立验证的子任务（Task 1, Task 2, ...）
-   - 每个子任务的明确验收命令/测试标准
-2. 向用户确认计划后再进入执行阶段（如果用户已明确说“直接设计并交给 glm 做”，可先落盘设计文档再直接推进）。
-3. 建议把详细设计/规格写入临时或项目内的 Markdown 文件（例如 `.glm-plan.md` 或 `/tmp/glm-task-1.md`），便于通过 `--attach` 或 `--prompt-file` 精准传给 ZCode，避免命令行转义问题。
-
-### 阶段 3：派发给当前机器的 ZCode GLM-5.4 执行
-1. **首次执行前做环境自检**（仅首次）：
-   ```bash
-   python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py doctor
-   ```
-   （Windows 下用 `python`。）若远端未部署运行时，提示用户在本地执行 `python deploy.py remote --ssh <host>` 同步。
-2. **派发子任务（带实时进展输出）**：
-   将清晰的规格、目标文件、禁止事项和自测命令写入任务提示词文件，然后调用：
-   ```bash
-   python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py run \
-     --cwd "<工作区绝对路径>" \
-     --prompt-file "<任务提示词文件路径>" \
-     --attach "<可选：设计文档路径>" \
-     --progress-file "<临时进展日志路径，如 /tmp/glm-progress.log>" \
-     --mode yolo \
-     --reasoning low \
-     --json
-   ```
-   - **推理等级建议**：常规功能开发、文档、单元测试推荐 `--reasoning low`（速度快、省额度）；复杂核心算法或疑难 Bug 再开 `--reasoning high` 或 `--reasoning max`。
-   - **实时进展可见性（避免让用户空等）**：
-     - `zcode_runner.py run` 默认每完成一轮模型调用都会往 `stderr` 和 `--progress-file` 实时写入简洁进展（轮次、耗时、调用了哪些 `Read/Write/Edit/Bash` 工具、Token 消耗与说明摘要），单轮超过 20 秒自动打心跳。
-     - 后台运行超过 ~25–30 秒时，Antigravity 可通过读取 `--progress-file` 或运行 `zcode_runner.py watch` 简要向用户同步当前进展，并配合 `update_focus` / `update_steps` 让用户实时看到执行状态。
-   - 从 JSON 返回值中记录 `sessionId`、`provider`、`usage`（Token 消耗）和 `response`。
-3. **分工纪律**：在 GLM 协作模式开启期间，**不要绕过 ZCode 自己把整块代码写完**；你的职责是把任务规格写透、让 ZCode GLM-5.4 动手实现，然后你做严格审查与验收。
-
-### 阶段 4：代码审查、测试验收与定向返工（Antigravity 主导）
-1. ZCode 完成后，Antigravity 必须亲自检查：
-   - 查看 `git status` / `git diff` 或读取修改后的文件；
-   - 运行单元测试、编译检查或验收命令。
-2. **若发现 Bug、遗漏或不符合设计**：
-   - 不要直接大改重写，而是基于上一步返回的 `sessionId` 把精准的 Review 意见和报错日志发回给同一个 ZCode 会话定向修复：
+### 阶段 1：并行多子 Agent 代码调研（外包给 GLM-5.4，严禁 Gemini 大量吞源码！）
+- **铁律**：只要涉及阅读 **> 3 个文件** 或调研陌生代码库，**Antigravity 不要自己连续 `read_file` / `grep` 翻几十个文件**！
+- **正确做法**：
+  1. Antigravity 最多只扫一眼顶层目录结构，立刻将调研拆成 **2–4 个互不重叠的维度**（例如：核心逻辑实现 / 配置与构建 / 测试与用例 / 报错与日志）。
+  2. 写入任务清单 `research_tasks.json`（要求每个子 Agent **只读调研**，输出 ≤ 800 字的结构化简报，包含精确文件路径、行号、关键接口与结论），一次调用 **`fanout --mode plan --reasoning low`** 并行唤起多个 GLM-5.4 子 Agent：
      ```bash
-     python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py run \
+     python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py fanout \
        --cwd "<工作区绝对路径>" \
-       --resume "<sessionId>" \
-       --prompt-file "<修复意见文件>" \
-       --mode yolo \
+       --tasks-file "<research_tasks.json>" \
+       --mode plan \
+       --reasoning low \
+       --max-workers 4 \
+       --out-dir "<临时报告目录>" \
+       --progress-file "<实时进展日志>" \
        --json
      ```
-3. 所有检查通过后，向用户汇报：完成了哪些任务、使用了哪个主机/模型（`host` / `provider`）、关键改动文件、验证结果，以及本次 GLM-5.4 的 **Token 消耗摘要**（`inputTokens` / `cacheReadTokens` / `outputTokens` / `modelRequestCount`）。
+     （轻量 2–3 个维度也可以直接用 `--task "维度A::调研..." --task "维度B::调研..."`，连 JSON 文件都省了。）
+  3. Antigravity **只用 1 轮**读完汇总报告，即可掌握全局上下文并与用户确认关键技术细节。
+
+### 阶段 2：设计开发计划与任务拆解（Antigravity 主导）
+1. 基于并行调研简报和用户需求，输出精炼的开发计划：
+   - 架构方案、接口契约、边界条件、明确验收命令；
+   - 拆分为可独立验证的子任务：
+     - **互不冲突的文件/模块** → 标记为可并行（交给 `fanout --mode yolo`）；
+     - **有先后依赖的任务** → 串行派发（交给 `run --mode yolo`）。
+2. 向用户确认方案后再派发编码（若用户已明确要求直接推进，可落盘规格后直接执行）。
+
+### 阶段 3：派发给当前机器的 ZCode GLM-5.4 执行
+- **单任务派发（`run`）**：
+  ```bash
+  python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py run \
+    --cwd "<工作区绝对路径>" \
+    --prompt-file "<任务规格文件>" \
+    --attach "<可选：设计文档>" \
+    --progress-file "<临时进展日志>" \
+    --mode yolo \
+    --reasoning low \
+    --json
+  ```
+- **多模块并行编码（`fanout --mode yolo`）**：
+  仅当各子任务修改**严格不重叠的文件集合**时使用（避免并行写冲突），在每个任务的 prompt 中明确限定各自允许修改的文件边界！
+- **推理强度与省额度建议**：
+  - 调研、常规代码、文档、单元测试：优先 `--reasoning low`（速度快 3–5 倍、不易超时、省额度）；
+  - 核心算法、并发/底层疑难 Bug：按需开启 `--reasoning high` 或 `--reasoning max`。
+- **实时进展可见性（避免空等）**：
+  - `run` 和 `fanout` 默认往 `stderr` 与 `--progress-file` 实时输出每轮进展（带 `[GLM-5.4/w1:任务名 | 00:12] Turn #2` 标签、工具调用、Token 与 20s 心跳）。
+  - 后台运行超过 ~25–30 秒时，读取 `--progress-file` 或运行 `zcode_runner.py watch` 向用户同步中间进展，配合 `update_focus` / `update_steps`。
+- **分工纪律**：GLM 模式开启期间，**不要绕过 ZCode 由 Gemini 自己手写大段实现代码**。
+
+### 阶段 4：精简审查、验收与定向返工（Antigravity 主导）
+1. 在给 GLM-5.4 的任务指令中，默认要求它**自己先跑完单元测试 / lint** 并在回复里给出 `git diff --stat` 与测试结果摘要，减少 Gemini 无谓的试错轮次。
+2. Antigravity 亲自复检关键 diff、运行核心验收命令与安全检查。
+3. 发现问题时，基于返回的 `sessionId` 用 `run --resume <sessionId>` 发回精准 Review 意见让 GLM-5.4 定向修复。
+4. 全部通过后，向用户汇报：完成内容、运行主机/Provider、验证结果，以及本次 GLM-5.4 的 **Token 与调用次数汇总**（`modelRequestCount` / `inputTokens` / `cacheReadTokens` / `outputTokens` / `totalTokens`）。

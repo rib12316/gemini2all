@@ -12,10 +12,12 @@ primary -> backup BigModel Coding Plan API key failover.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -447,8 +449,13 @@ class LiveProgressWatcher:
         heartbeat_sec: int = 20,
         poll_interval: float = 0.8,
         stream=None,
+        worker_tag: str | None = None,
+        prompt_hint: str | None = None,
+        claimed_files: set[str] | None = None,
+        claim_lock: threading.Lock | None = None,
+        emit_lock: threading.Lock | None = None,
     ):
-        self.model_label = model_label
+        self.model_label = f"{model_label}/{worker_tag}" if worker_tag else model_label
         self.provider_id = provider_id
         self.resume = resume
         self.rollout_dir = rollout_dir or get_rollout_dir()
@@ -456,6 +463,10 @@ class LiveProgressWatcher:
         self.heartbeat_sec = max(5, int(heartbeat_sec))
         self.poll_interval = poll_interval
         self.stream = stream if stream is not None else sys.stderr
+        self.prompt_hint = (prompt_hint or "").strip()[:60]
+        self._claimed_files = claimed_files
+        self._claim_lock = claim_lock
+        self._emit_lock = emit_lock
 
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -472,17 +483,24 @@ class LiveProgressWatcher:
 
     def _emit(self, message: str) -> None:
         self._last_emit = time.time()
-        try:
-            print(message, file=self.stream, flush=True)
-        except OSError:
-            pass
-        if self.progress_file:
+        def _write() -> None:
             try:
-                self.progress_file.parent.mkdir(parents=True, exist_ok=True)
-                with open(self.progress_file, "a", encoding="utf-8") as fh:
-                    fh.write(message + "\n")
+                print(message, file=self.stream, flush=True)
             except OSError:
                 pass
+            if self.progress_file:
+                try:
+                    self.progress_file.parent.mkdir(parents=True, exist_ok=True)
+                    with open(self.progress_file, "a", encoding="utf-8") as fh:
+                        fh.write(message + "\n")
+                except OSError:
+                    pass
+
+        if self._emit_lock is not None:
+            with self._emit_lock:
+                _write()
+        else:
+            _write()
 
     def _snapshot(self) -> None:
         if self.resume:
@@ -496,11 +514,29 @@ class LiveProgressWatcher:
         elif self.rollout_dir.is_dir():
             self._initial_files = {p.name for p in self.rollout_dir.glob("model-io-sess_*.jsonl")}
 
+    def _file_matches_prompt(self, path: Path) -> bool:
+        if not self.prompt_hint:
+            return True
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                first_line = fh.readline(512 * 1024)
+            if not first_line:
+                return False
+            # JSON strings escape newlines/quotes; match a clean prefix of the first line of prompt
+            first_prompt_line = next((ln.strip() for ln in self.prompt_hint.splitlines() if ln.strip()), "")
+            probe = first_prompt_line[:40]
+            if not probe:
+                return True
+            escaped = json.dumps(probe, ensure_ascii=True)[1:-1]
+            raw_probe = json.dumps(probe, ensure_ascii=False)[1:-1]
+            return (raw_probe in first_line) or (escaped in first_line)
+        except OSError:
+            return False
+
     def _discover_target(self) -> None:
         if self._target_file is not None or not self.rollout_dir.is_dir():
             return
-        newest: Path | None = None
-        newest_mtime = 0.0
+        candidates: list[tuple[float, Path]] = []
         for p in self.rollout_dir.glob("model-io-sess_*.jsonl"):
             if p.name in self._initial_files:
                 continue
@@ -508,12 +544,28 @@ class LiveProgressWatcher:
                 mt = p.stat().st_mtime
             except OSError:
                 continue
-            if mt >= self._started_at - 2.0 and mt >= newest_mtime:
-                newest = p
-                newest_mtime = mt
-        if newest is not None:
-            self._target_file = newest
-            m_sid = newest.name.removeprefix("model-io-").removesuffix(".jsonl")
+            if mt >= self._started_at - 2.0:
+                candidates.append((mt, p))
+        if not candidates:
+            return
+        candidates.sort(key=lambda item: item[0], reverse=True)
+
+        chosen: Path | None = None
+        if self._claim_lock is not None and self._claimed_files is not None:
+            with self._claim_lock:
+                for _, p in candidates:
+                    if p.name in self._claimed_files:
+                        continue
+                    if self._file_matches_prompt(p):
+                        self._claimed_files.add(p.name)
+                        chosen = p
+                        break
+        else:
+            chosen = candidates[0][1]
+
+        if chosen is not None:
+            self._target_file = chosen
+            m_sid = chosen.name.removeprefix("model-io-").removesuffix(".jsonl")
             self.session_id = m_sid
             self._emit(
                 f"[{self.model_label} | {format_elapsed(time.time() - self._started_at)}] "
@@ -598,6 +650,10 @@ def run_once(
     show_progress: bool = False,
     progress_file: str | None = None,
     heartbeat_sec: int = 20,
+    worker_tag: str | None = None,
+    claimed_files: set[str] | None = None,
+    claim_lock: threading.Lock | None = None,
+    emit_lock: threading.Lock | None = None,
 ) -> tuple[int, str, str, dict | None]:
     cfg_payload = build_personal_provider_config(
         providers=providers,
@@ -644,6 +700,11 @@ def run_once(
                 resume=resume,
                 progress_file=progress_file,
                 heartbeat_sec=heartbeat_sec,
+                worker_tag=worker_tag,
+                prompt_hint=prompt if claimed_files is not None else None,
+                claimed_files=claimed_files,
+                claim_lock=claim_lock,
+                emit_lock=emit_lock,
             )
             watcher.start()
 
@@ -1035,6 +1096,306 @@ def cmd_watch(args: argparse.Namespace) -> int:
     return 0
 
 
+def rotate_providers(providers: list[dict], worker_index: int, balance_keys: bool) -> list[dict]:
+    if not providers or not balance_keys or len(providers) <= 1:
+        return list(providers)
+    offset = worker_index % len(providers)
+    return providers[offset:] + providers[:offset]
+
+
+def parse_fanout_tasks(
+    tasks_file: str | None,
+    inline_tasks: list[str] | None,
+    default_cwd: str,
+    default_mode: str,
+    default_reasoning: str,
+    default_model: str,
+    default_timeout: int,
+) -> list[dict]:
+    raw_items: list = []
+    if tasks_file:
+        data = json.loads(Path(tasks_file).expanduser().read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("tasks"), list):
+            raw_items.extend(data["tasks"])
+        elif isinstance(data, list):
+            raw_items.extend(data)
+        else:
+            raise ValueError("tasks-file 必须是 JSON 数组或包含 'tasks' 数组的对象")
+    for item in inline_tasks or []:
+        if "::" in item:
+            name, prompt = item.split("::", 1)
+            raw_items.append({"name": name.strip(), "prompt": prompt.strip()})
+        else:
+            raw_items.append({"prompt": item.strip()})
+
+    if not raw_items:
+        raise ValueError("请通过 --tasks-file 或至少一个 --task 提供并行子任务")
+
+    tasks: list[dict] = []
+    for idx, entry in enumerate(raw_items, 1):
+        if isinstance(entry, str):
+            entry = {"prompt": entry}
+        if not isinstance(entry, dict):
+            raise ValueError(f"第 {idx} 个任务格式无效，应为对象或字符串")
+        prompt = ""
+        if entry.get("prompt_file"):
+            prompt = Path(entry["prompt_file"]).expanduser().read_text(encoding="utf-8").strip()
+        elif entry.get("prompt"):
+            prompt = str(entry["prompt"]).strip()
+        if not prompt:
+            raise ValueError(f"第 {idx} 个任务缺少 prompt 或 prompt_file")
+
+        name = str(entry.get("name") or f"task-{idx}").strip()
+        cwd = str(Path(entry.get("cwd") or default_cwd).expanduser().resolve())
+        tasks.append(
+            {
+                "index": idx - 1,
+                "name": name,
+                "prompt": prompt,
+                "cwd": cwd,
+                "mode": entry.get("mode") or default_mode,
+                "reasoning": entry.get("reasoning") or default_reasoning,
+                "model": entry.get("model") or default_model,
+                "timeout": int(entry.get("timeout") or default_timeout),
+                "attach": list(entry.get("attach") or []),
+                "provider": entry.get("provider"),
+                "resume": entry.get("resume"),
+            }
+        )
+    return tasks
+
+
+def aggregate_usages(results: list[dict]) -> dict[str, int]:
+    totals = {
+        "modelRequestCount": 0,
+        "inputTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "outputTokens": 0,
+        "totalTokens": 0,
+    }
+    for r in results:
+        u = r.get("usage")
+        if not isinstance(u, dict):
+            continue
+        for k in totals:
+            totals[k] += int(u.get(k, 0) or 0)
+    return totals
+
+
+def _safe_filename(name: str) -> str:
+    cleaned = re.sub(r"[^\w.-]+", "_", name.strip(), flags=re.UNICODE).strip("._")
+    return cleaned or "worker"
+
+
+def cmd_fanout(args: argparse.Namespace) -> int:
+    cfg_path = find_config_path(args.config)
+    cfg = load_config(cfg_path)
+    runtime = find_zcode_runtime()
+    providers = cfg.get("providers", [])
+    if not providers:
+        raise RuntimeError("config.json 中未配置任何 providers。")
+
+    default_mode = args.mode or "plan"
+    default_reasoning = args.reasoning or "low"
+    default_model = args.model or cfg.get("model", "GLM-5.4")
+    default_timeout = int(args.timeout or cfg.get("timeout_seconds", 600))
+    failover_keywords = cfg.get("failover_error_keywords", [])
+    balance_keys = not args.no_balance_keys
+
+    tasks = parse_fanout_tasks(
+        tasks_file=args.tasks_file,
+        inline_tasks=args.task,
+        default_cwd=args.cwd,
+        default_mode=default_mode,
+        default_reasoning=default_reasoning,
+        default_model=default_model,
+        default_timeout=default_timeout,
+    )
+
+    max_workers = max(1, min(int(args.max_workers), len(tasks)))
+    claimed_files: set[str] = set()
+    claim_lock = threading.Lock()
+    emit_lock = threading.Lock()
+    t_all = time.time()
+
+    if not args.no_progress:
+        with emit_lock:
+            print(
+                f"[fanout] 启动 {len(tasks)} 个并行 {default_model} 子 Agent "
+                f"(并发={max_workers}, mode={default_mode}, reasoning={default_reasoning}, "
+                f"双Key负载均衡={'ON' if balance_keys else 'OFF'})",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def run_worker(task: dict) -> dict:
+        idx = task["index"]
+        if task.get("provider"):
+            worker_providers = [p for p in providers if p["id"] == task["provider"]]
+            if not worker_providers:
+                raise RuntimeError(f"未在 config.json 中找到 provider: {task['provider']}")
+        else:
+            worker_providers = rotate_providers(providers, idx, balance_keys=balance_keys)
+
+        worker_tag = f"w{idx + 1}:{task['name'][:16]}"
+        attempts = []
+        last_rc = 1
+        last_parsed = None
+        last_stdout = ""
+        last_stderr = ""
+        used_provider = worker_providers[0]["id"]
+        wt0 = time.time()
+
+        for p_idx, prov in enumerate(worker_providers):
+            used_provider = prov["id"]
+            pt0 = time.time()
+            try:
+                rc, stdout, stderr, parsed = run_once(
+                    runtime=runtime,
+                    providers=providers,
+                    active_provider=prov,
+                    prompt=task["prompt"],
+                    cwd=task["cwd"],
+                    model=task["model"],
+                    reasoning=task["reasoning"],
+                    mode=task["mode"],
+                    attachments=task["attach"],
+                    resume=task["resume"],
+                    cont=False,
+                    timeout=task["timeout"],
+                    show_progress=not args.no_progress,
+                    progress_file=args.progress_file,
+                    heartbeat_sec=args.heartbeat,
+                    worker_tag=worker_tag,
+                    claimed_files=claimed_files,
+                    claim_lock=claim_lock,
+                    emit_lock=emit_lock,
+                )
+            except subprocess.TimeoutExpired:
+                rc, stdout, stderr, parsed = 124, "", f"Execution timed out after {task['timeout']}s", None
+
+            p_elapsed = round(time.time() - pt0, 2)
+            last_rc, last_stdout, last_stderr, last_parsed = rc, stdout, stderr, parsed
+            attempts.append({"provider": used_provider, "rc": rc, "elapsed_sec": p_elapsed})
+
+            if rc == 0 and parsed is not None:
+                break
+
+            has_next = p_idx + 1 < len(worker_providers)
+            if has_next and should_failover(rc, stdout, stderr, failover_keywords):
+                with emit_lock:
+                    print(
+                        f"[failover/{worker_tag}] {used_provider} 失败 (rc={rc})，"
+                        f"自动切换 -> {worker_providers[p_idx + 1]['id']}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                continue
+            break
+
+        total_elapsed = round(time.time() - wt0, 2)
+        if not args.no_progress:
+            status_str = "OK" if last_rc == 0 else f"FAIL(rc={last_rc})"
+            u = (last_parsed or {}).get("usage") or {}
+            with emit_lock:
+                print(
+                    f"[fanout/{worker_tag}] 完成 [{status_str}] ({total_elapsed}s, provider={used_provider}, "
+                    f"reqs={u.get('modelRequestCount', 0)}, tok={format_tokens(int(u.get('totalTokens', 0) or 0))})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        return {
+            "index": idx,
+            "name": task["name"],
+            "ok": last_rc == 0,
+            "provider": used_provider,
+            "model": task["model"],
+            "mode": task["mode"],
+            "reasoning_level": task["reasoning"],
+            "cwd": task["cwd"],
+            "sessionId": (last_parsed or {}).get("sessionId"),
+            "response": (last_parsed or {}).get("response") if last_parsed else last_stdout,
+            "usage": (last_parsed or {}).get("usage"),
+            "elapsed_sec": total_elapsed,
+            "attempts": attempts,
+            "stderr": last_stderr if last_rc != 0 else "",
+        }
+
+    results_by_idx: dict[int, dict] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_map = {pool.submit(run_worker, t): t["index"] for t in tasks}
+        for fut in concurrent.futures.as_completed(future_map):
+            idx = future_map[fut]
+            try:
+                results_by_idx[idx] = fut.result()
+            except Exception as exc:
+                results_by_idx[idx] = {
+                    "index": idx,
+                    "name": tasks[idx]["name"],
+                    "ok": False,
+                    "error": str(exc),
+                }
+
+    ordered_results = [results_by_idx[i] for i in range(len(tasks))]
+    succeeded = sum(1 for r in ordered_results if r.get("ok"))
+    failed = len(ordered_results) - succeeded
+    provider_breakdown: dict[str, int] = {}
+    for r in ordered_results:
+        pid = r.get("provider") or "unknown"
+        provider_breakdown[pid] = provider_breakdown.get(pid, 0) + 1
+
+    summary = {
+        "ok": failed == 0,
+        "host": socket.gethostname(),
+        "platform": platform.system(),
+        "total_tasks": len(ordered_results),
+        "succeeded": succeeded,
+        "failed": failed,
+        "elapsed_sec": round(time.time() - t_all, 2),
+        "provider_breakdown": provider_breakdown,
+        "total_usage": aggregate_usages(ordered_results),
+        "results": ordered_results,
+    }
+
+    if args.out_dir:
+        out_dir = Path(args.out_dir).expanduser().resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "summary.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        for r in ordered_results:
+            fname = f"{r['index'] + 1:02d}_{_safe_filename(r['name'])}.md"
+            body = (
+                f"# {r['name']}\n\n"
+                f"- status: {'OK' if r.get('ok') else 'FAIL'}\n"
+                f"- provider: {r.get('provider')}\n"
+                f"- sessionId: {r.get('sessionId')}\n"
+                f"- elapsed_sec: {r.get('elapsed_sec')}\n\n"
+                f"{r.get('response') or r.get('stderr') or r.get('error') or ''}\n"
+            )
+            (out_dir / fname).write_text(body, encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    else:
+        tu = summary["total_usage"]
+        print(
+            f"=== Fanout 完成: {succeeded}/{len(ordered_results)} 成功 "
+            f"| 耗时 {summary['elapsed_sec']}s | 请求 {tu['modelRequestCount']} 次 "
+            f"| total={format_tokens(tu['totalTokens'])} "
+            f"(in={format_tokens(tu['inputTokens'])}, cache={format_tokens(tu['cacheReadTokens'])}, "
+            f"out={format_tokens(tu['outputTokens'])}) ==="
+        )
+        for r in ordered_results:
+            tag = "OK" if r.get("ok") else "FAIL"
+            print(f"\n--- [{tag}] {r['name']} ({r.get('provider')} | {r.get('elapsed_sec')}s | {r.get('sessionId')}) ---")
+            print((r.get("response") or r.get("stderr") or r.get("error") or "(无输出)").strip())
+
+    return 0 if failed == 0 else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zcode_runner.py",
@@ -1068,6 +1429,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("-f", "--follow", action="store_true", help="持续跟踪实时进展（类似 tail -f）")
     p_watch.add_argument("--json", action="store_true", help="输出结构化 JSON")
     p_watch.set_defaults(func=cmd_watch)
+
+    p_fan = sub.add_parser("fanout", help="并行唤起多个 GLM-5.4 子 Agent 分头调研或分模块编码（支持双 Key 负载均衡）")
+    p_fan.add_argument("--tasks-file", help="JSON 任务清单文件（数组或 {'tasks': [...]}）")
+    p_fan.add_argument("--task", action="append", help="内联子任务，格式 '名称::指令' 或直接 '指令'（可重复）")
+    p_fan.add_argument("--cwd", default=".", help="默认工作目录（单个任务可在 JSON 中覆盖）")
+    p_fan.add_argument("--mode", choices=["yolo", "build", "edit", "plan", "guarded"], default="plan", help="默认权限模式（调研推荐 plan，编码用 yolo）")
+    p_fan.add_argument("--model", help="默认模型 ID（默认 GLM-5.4）")
+    p_fan.add_argument("--reasoning", choices=["low", "high", "max"], default="low", help="默认推理强度（并行调研推荐 low）")
+    p_fan.add_argument("--max-workers", type=int, default=4, help="最大并行子 Agent 数（默认 4）")
+    p_fan.add_argument("--no-balance-keys", action="store_true", help="关闭主备双 Key 轮询负载均衡（全部优先主 Key）")
+    p_fan.add_argument("--timeout", type=int, help="单个子 Agent 超时秒数（默认 600）")
+    p_fan.add_argument("--out-dir", help="可选：将每个子 Agent 的 Markdown 报告与 summary.json 保存到指定目录")
+    p_fan.add_argument("--no-progress", action="store_true", help="关闭 stderr 实时进度流")
+    p_fan.add_argument("--progress-file", help="将所有子 Agent 实时进展同步写入日志文件")
+    p_fan.add_argument("--heartbeat", type=int, default=20, help="长轮次心跳提示间隔（秒，默认 20）")
+    p_fan.add_argument("--json", action="store_true", help="输出聚合 JSON 结果")
+    p_fan.set_defaults(func=cmd_fanout)
 
     p_doc = sub.add_parser("doctor", help="检查当前机器（本地/远程）ZCode 运行时与模型配置")
     p_doc.add_argument("--live", action="store_true", help="执行真实 GLM-5.4 连通性测试（逐个测试主备 Key）")

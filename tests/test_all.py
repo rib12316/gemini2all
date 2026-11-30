@@ -368,5 +368,135 @@ class RunnerLiveProgressTests(unittest.TestCase):
             self.assertEqual(data["total_usage"]["totalTokens"], 2200)
 
 
+class RunnerFanoutTests(unittest.TestCase):
+    def test_rotate_providers_balances_keys(self):
+        provs = [{"id": "p1"}, {"id": "p2"}]
+        self.assertEqual([p["id"] for p in zcode_runner.rotate_providers(provs, 0, True)], ["p1", "p2"])
+        self.assertEqual([p["id"] for p in zcode_runner.rotate_providers(provs, 1, True)], ["p2", "p1"])
+        self.assertEqual([p["id"] for p in zcode_runner.rotate_providers(provs, 2, True)], ["p1", "p2"])
+        self.assertEqual([p["id"] for p in zcode_runner.rotate_providers(provs, 1, False)], ["p1", "p2"])
+
+    def test_parse_fanout_tasks_inline_and_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            tf = Path(td) / "tasks.json"
+            tf.write_text(
+                json.dumps([{"name": "from-file", "prompt": "inspect A", "mode": "plan"}]),
+                encoding="utf-8",
+            )
+            tasks = zcode_runner.parse_fanout_tasks(
+                tasks_file=str(tf),
+                inline_tasks=["inline-b::inspect B", "inspect C"],
+                default_cwd=td,
+                default_mode="plan",
+                default_reasoning="low",
+                default_model="GLM-5.4",
+                default_timeout=300,
+            )
+        self.assertEqual([t["name"] for t in tasks], ["from-file", "inline-b", "task-3"])
+        self.assertEqual([t["prompt"] for t in tasks], ["inspect A", "inspect B", "inspect C"])
+
+    def test_cmd_fanout_parallel_load_balance_and_out_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "model": "GLM-5.4",
+                        "reasoning_level": "low",
+                        "default_mode": "plan",
+                        "timeout_seconds": 120,
+                        "providers": [
+                            {"id": "p-primary", "apiKey": "FAKE_KEY_1111111111"},
+                            {"id": "p-backup", "apiKey": "FAKE_KEY_2222222222"},
+                        ],
+                        "failover_error_keywords": ["429"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = Path(td) / "reports"
+
+            def fake_run_once(**kwargs):
+                pid = kwargs["active_provider"]["id"]
+                prompt = kwargs["prompt"]
+                parsed = {
+                    "sessionId": f"sess_{pid}",
+                    "response": f"Summary for {prompt} via {pid}",
+                    "usage": {
+                        "modelRequestCount": 2,
+                        "inputTokens": 1000,
+                        "cacheReadTokens": 400,
+                        "outputTokens": 100,
+                        "totalTokens": 1100,
+                    },
+                }
+                return 0, json.dumps(parsed), "", parsed
+
+            ns = zcode_runner.build_parser().parse_args(
+                [
+                    "--config", str(cfg_path),
+                    "fanout",
+                    "--cwd", td,
+                    "--task", "core::survey core",
+                    "--task", "tests::survey tests",
+                    "--max-workers", "2",
+                    "--out-dir", str(out_dir),
+                    "--no-progress",
+                    "--json",
+                ]
+            )
+            buf = io.StringIO()
+            with mock.patch.object(zcode_runner, "find_zcode_runtime", return_value={"kind": "binary", "cmd": ["zcode"]}), \
+                 mock.patch.object(zcode_runner, "run_once", side_effect=fake_run_once), \
+                 contextlib.redirect_stdout(buf):
+                rc = zcode_runner.cmd_fanout(ns)
+
+            self.assertEqual(rc, 0)
+            summary = json.loads(buf.getvalue())
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["succeeded"], 2)
+            # Dual-key balancing should assign p-primary to worker 0 and p-backup to worker 1
+            self.assertEqual(summary["results"][0]["provider"], "p-primary")
+            self.assertEqual(summary["results"][1]["provider"], "p-backup")
+            self.assertEqual(summary["total_usage"]["totalTokens"], 2200)
+            self.assertEqual(summary["total_usage"]["modelRequestCount"], 4)
+            self.assertTrue((out_dir / "summary.json").is_file())
+            self.assertTrue((out_dir / "01_core.md").is_file())
+            self.assertTrue((out_dir / "02_tests.md").is_file())
+
+    def test_concurrent_watchers_claim_distinct_rollout_files(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            claimed: set[str] = set()
+            lock = threading.Lock()
+            buf1, buf2 = io.StringIO(), io.StringIO()
+            w1 = zcode_runner.LiveProgressWatcher(
+                "GLM-5.4", "p1", rollout_dir=rdir, stream=buf1,
+                worker_tag="w1", prompt_hint="ALPHA_UNIQUE_PROMPT",
+                claimed_files=claimed, claim_lock=lock,
+            )
+            w2 = zcode_runner.LiveProgressWatcher(
+                "GLM-5.4", "p2", rollout_dir=rdir, stream=buf2,
+                worker_tag="w2", prompt_hint="BETA_UNIQUE_PROMPT",
+                claimed_files=claimed, claim_lock=lock,
+            )
+            w1._snapshot()
+            w2._snapshot()
+            (rdir / "model-io-sess_alpha.jsonl").write_text(
+                json.dumps({"durationMs": 1000, "request": {"body": {"messages": [{"content": "ALPHA_UNIQUE_PROMPT"}]}}, "response": {"toolCalls": [], "usage": {"inputTokens": 10, "outputTokens": 5}}}) + "\n",
+                encoding="utf-8",
+            )
+            (rdir / "model-io-sess_beta.jsonl").write_text(
+                json.dumps({"durationMs": 1000, "request": {"body": {"messages": [{"content": "BETA_UNIQUE_PROMPT"}]}}, "response": {"toolCalls": [], "usage": {"inputTokens": 20, "outputTokens": 6}}}) + "\n",
+                encoding="utf-8",
+            )
+            w1.poll_once()
+            w2.poll_once()
+            self.assertEqual(w1.session_id, "sess_alpha")
+            self.assertEqual(w2.session_id, "sess_beta")
+
+
 if __name__ == "__main__":
     unittest.main()
