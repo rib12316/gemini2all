@@ -1,0 +1,11 @@
+{
+  "name": "zcode-glm-delegator",
+  "displayName": "ZCode GLM-5.4 Delegator",
+  "description": "Opt-in dual-agent workflow: Antigravity handles technical design, planning, and review while delegating concrete coding tasks to ZCode (GLM-5.4) on the active local or remote SSH host.",
+  "version": "1.0.0",
+  "suggestedPrompts": [
+    "/glm 帮我设计并实现一个新功能（你来定方案，具体编码交给 zcode GLM-5.4）",
+    "/glm 检查当前环境的 zcode GLM-5.4 连通性",
+    "关闭 glm 模式，后续直接由 Antigravity 自己实现"
+  ]
+}

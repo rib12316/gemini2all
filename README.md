@@ -1,0 +1,85 @@
+# gemini2all
+
+把 AI 编码助手接到任意开发机的两件套：一条持久 SSH 隧道 + 一套双智能体协作调度。全部基于 Python 标准库，无需第三方依赖。
+
+| 模块 | 作用 |
+| --- | --- |
+| [`ssh-tunnel/`](ssh-tunnel/) | 用一次临时 `ssh -J` 建立**持久本地 SSH 隧道**（`-L 22222`），并把本地 Clash Verge **反向代理**到远端（`-R 7897`） |
+| [`zcode-orchestrator/`](zcode-orchestrator/) | **Antigravity（设计 / 验收）+ ZCode GLM-5.4（执行）** 协作插件与调度器，本地 Windows 与远程 Linux 自动适配 |
+
+## 架构联动
+
+```
+┌─ 本地 Windows ────────────────────────────────────────┐   ┌─ 远端 Linux 开发机 ──────────────┐
+│                                                       │   │                                  │
+│  Antigravity IDE ──▶ dev-remote (127.0.0.1:22222) ─═══╪═══▶ sshd :<port>                  │
+│         │       ssh-tunnel/tunnel.py (ssh -N -J …)    │   │                                  │
+│         │                                             │   │  ~/.gemini/config/plugins/       │
+│         ▼  Remote-SSH 打开远端项目                      │   │    zcode-glm-delegator/   ◀══════╪═ deploy.py remote --ssh dev-remote
+│  Antigravity Agent（设计 / 审查 / 验收）                  │   │      skills/glm  (/glm)          │
+│         │  /glm  或  .glm-mode                         │   │      scripts/zcode_runner.py    │
+│         ▼                                             │   │         │ run --prompt-file …          │
+│  zcode_runner.py ──▶ 当前机器的 ZCode GLM-5.4            │   │         ▼                        │
+│         │      （本地模式直接驱动本机 ZCode）               │   │  ZCode GLM-5.4 ──▶ BigModel API │
+│  Clash Verge 127.0.0.1:7897 ◀════ -R 7897 ══════════════╪═══╝  127.0.0.1:7897 (代理出网)      │
+└───────────────────────────────────────────────────────┘   └──────────────────────────────────┘
+```
+
+流程：
+
+1. **建隧道**：`ssh-tunnel/tunnel.py` 用平台临时 `ssh -J` 命令建立长连接，本地得到 `dev-remote`（`127.0.0.1:22222`），远端得到 `127.0.0.1:7897` 代理。
+2. **连远端**：Antigravity IDE 通过 Remote-SSH 连接 `dev-remote` 打开项目。
+3. **部署插件**：`zcode-orchestrator/deploy.py remote --ssh dev-remote` 把 `/glm` 技能、调度脚本、配置（含主备 Key）和便携 ZCode 运行时同步到远端。
+4. **协作开发**：Antigravity 做需求对齐与设计，按需开启 GLM 模式后由 `zcode_runner.py` 在**当前机器**驱动 ZCode GLM-5.4 编码，Antigravity 审查并跑测试，必要时凭 `sessionId` 定向返工。
+
+两个模块相互独立：只在本地使用时无需隧道；只需代理/隧道时无需安装插件。
+
+## 快速上手
+
+### 1. 持久隧道 + 远端代理
+
+```bash
+cd ssh-tunnel
+python tunnel.py ssh -J <user>:<TOKEN>@<jump-host>:<jump-port> -p <remote-ssh-port> <user>@<host>
+```
+
+在 `~/.ssh/config` 中添加 `dev-remote`（`HostName 127.0.0.1` / `Port 22222` / `IdentityFile ~/.ssh/id_rsa`），
+并在远端配置 `~/.curlrc`、`~/.wgetrc`、`/etc/environment` 指向 `127.0.0.1:7897`。
+详见 [ssh-tunnel/README.md](ssh-tunnel/README.md)。
+
+### 2. 配置并部署编排器
+
+```bash
+cd zcode-orchestrator
+cp config.example.json config.json      # 填入你的 BigModel Coding Plan API Key（主 / 备）
+
+python deploy.py local                  # 本地 Windows
+python deploy.py remote --ssh dev-remote   # 远程 Linux（可加 --live 做连通性测试）
+python zcode_runner.py doctor           # 自检
+```
+
+详见 [zcode-orchestrator/README.md](zcode-orchestrator/README.md)。
+
+### 3. 按需开启 GLM 协作（默认关闭）
+
+- 对话中输入 `/glm <需求>`，或明确说「开启 glm」；
+- 或为项目开启标记：`python zcode_runner.py toggle on --cwd <项目目录>`（关闭：`toggle off`）；
+- 或通过安装 / 禁用 `zcode-glm-delegator` 插件做整机级开关。
+
+## 运行测试
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+`tests/test_all.py` 覆盖隧道命令解析与参数构造、调度器的脱敏 / 主备切换 / provider 配置 / 模式开关、
+部署缺配置时的友好提示，以及仓库级密钥泄露扫描。测试均为纯单元测试，不发起网络请求、不需要 API Key。
+
+## 安全说明
+
+- **永不提交** `config.json`、`zcode-builtin.json`、`.env*`、`.glm-mode`（已在 `.gitignore` 中）；仓库只保留 `config.example.json` 占位模板。
+- 文档与示例中的 IP / 域名 / Token 均为占位符，请替换为你自己的值。
+- 临时跳板 Token 仅在建立隧道时使用，不要写入文件。
+- 隧道两端均绑定 `127.0.0.1`，不对外暴露 SSH 入口或代理端口。
+- 调度器所有输出对 API Key 脱敏；默认权限模式为 `yolo`，可改为 `plan` / `guarded`。
+- 单元测试中的安全扫描会遍历仓库文件，阻止真实密钥片段被误提交。

@@ -1,0 +1,37 @@
+{
+  "model": "GLM-5.4",
+  "reasoning_level": "high",
+  "default_mode": "yolo",
+  "timeout_seconds": 600,
+  "providers": [
+    {
+      "id": "bigmodel-api-primary",
+      "name": "BigModel Coding Plan (Primary)",
+      "templateId": "bigmodel-api",
+      "apiKey": "YOUR_PRIMARY_BIGMODEL_API_KEY"
+    },
+    {
+      "id": "bigmodel-api-backup",
+      "name": "BigModel Coding Plan (Backup)",
+      "templateId": "bigmodel-api",
+      "apiKey": "YOUR_BACKUP_BIGMODEL_API_KEY"
+    }
+  ],
+  "failover_error_keywords": [
+    "429",
+    "rate limit",
+    "quota",
+    "insufficient",
+    "balance",
+    "unauthorized",
+    "401",
+    "403",
+    "502",
+    "503",
+    "504",
+    "overloaded",
+    "temporarily unavailable",
+    "econnreset",
+    "etimedout"
+  ]
+}
