@@ -60,9 +60,9 @@ python zcode_runner.py doctor           # 自检
 
 详见 [zcode-orchestrator/README.md](zcode-orchestrator/README.md)。
 
-### 3. 按需开启 GLM 协作（默认关闭）
+### 3. 按需开启 GLM 协作（严格默认关闭）
 
-- 对话中输入 `/glm <需求>`，或明确说「开启 glm」；
+- 对话中显式输入 `/glm <需求>`；
 - 或为项目开启标记：`python zcode_runner.py toggle on --cwd <项目目录>`（关闭：`toggle off`）；
 - 或通过安装 / 禁用 `zcode-glm-delegator` 插件做整机级开关。
 

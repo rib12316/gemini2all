@@ -1,14 +1,14 @@
 ---
 name: glm
 description: >-
-  OPT-IN ONLY — Never activate automatically on normal coding requests. Activate ONLY
-  when the user explicitly invokes `/glm`, asks to turn on GLM / ZCode delegation mode
-  (e.g. "开启 glm", "用 glm5.4 做", "交给 zcode 实现", "并行调研"), or when the workspace
-  contains a `.glm-mode` marker file and the user requests research/implementation work.
-  Maximizes Gemini quota savings by delegating codebase exploration (via parallel
-  multi-GLM-5.4 `fanout` subagents) and concrete coding execution to ZCode (GLM-5.4) on
-  the active host (local Windows or remote SSH Linux), while Antigravity focuses on
-  architecture, alignment, planning, and concise verification.
+  STRICT OPT-IN ONLY — Never activate automatically on normal coding or research
+  requests, and never auto-trigger from natural-language keywords (including "并行调研"
+  or casual mentions). Activate ONLY when the user explicitly invokes `/glm`, or when
+  the active workspace root explicitly contains a `.glm-mode` marker file. Maximizes
+  Gemini quota savings by delegating codebase exploration (via parallel multi-GLM-5.4
+  `fanout` subagents) and concrete coding execution to ZCode (GLM-5.4) on the active
+  host (local Windows or remote SSH Linux), while Antigravity focuses on architecture,
+  alignment, planning, and concise verification.
 ---
 
 # Antigravity + ZCode (GLM-5.4) 极致省额度协作工作流
@@ -18,12 +18,12 @@ description: >-
 - **ZCode (GLM-5.4)** 承担高消耗的重体力活：**多子 Agent 并行读源码调研（`fanout --mode plan`）+ 具体编码/跑测/修 Bug（`run` / `fanout --mode yolo`）**；
 - **本地 / 远程自动适配**：本地打开 Antigravity 指挥本机 ZCode，SSH 连接远程服务器时自动指挥该服务器上的 ZCode。
 
-## 开关规则（默认关闭）
+## 开关规则（严格默认关闭）
 
-- **默认关闭**：普通对话不要擅自调用 `zcode_runner.py`。
-- **开启条件**：
-  1. 用户显式输入 `/glm` 或明确要求开启 GLM / ZCode 分工或并行调研模式；或
-  2. 当前项目根目录存在 `.glm-mode` 文件且用户提出调研/开发任务。
+- **默认关闭**：任何普通对话（包括提到“并行调研”等通用词）**绝不自动触发**，不要擅自调用 `zcode_runner.py`。
+- **唯一开启条件**：
+  1. 用户显式输入 **`/glm`**；或
+  2. 当前项目根目录明确存在 **`.glm-mode`** 标记文件（由用户手动 `toggle on` 创建）。
 - **关闭条件**：用户说「关闭 glm」「退出 glm 模式」「后面你自己写」时，立即恢复 Antigravity 直接执行。
 
 ---

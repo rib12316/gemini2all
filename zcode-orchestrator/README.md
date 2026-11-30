@@ -90,7 +90,7 @@ python zcode_runner.py toggle status
 
 | 方式 | 做法 | 适用 |
 | --- | --- | --- |
-| 1. `/glm` 技能 | 输入 `/glm <需求>`，或明确说「开启 glm」「交给 zcode 实现」 | 单次任务 |
+| 1. `/glm` 技能 | 显式输入 `/glm <需求>`（普通口头描述不会自动触发） | 单次任务 |
 | 2. `.glm-mode` 项目标记 | 在项目根目录执行 `python zcode_runner.py toggle on --cwd <项目目录>`（生成 `.glm-mode`，关闭用 `toggle off`） | 整个项目持续协作 |
 | 3. 插件总开关 | 插件只有安装后才可见：`python deploy.py local` 即开启；在 Antigravity 插件管理中禁用/卸载 `zcode-glm-delegator`（或删除 `~/.gemini/config/plugins/zcode-glm-delegator/`）即全局关闭 | 整机级别 |
 
