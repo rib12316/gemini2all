@@ -22,6 +22,7 @@ sys.path.insert(0, str(REPO_ROOT / "ssh-tunnel"))
 sys.path.insert(0, str(REPO_ROOT / "zcode-orchestrator"))
 
 tunnel = importlib.import_module("tunnel")
+bootstrap = importlib.import_module("bootstrap")
 zcode_runner = importlib.import_module("zcode_runner")
 deploy = importlib.import_module("deploy")
 
@@ -496,6 +497,76 @@ class RunnerFanoutTests(unittest.TestCase):
             w2.poll_once()
             self.assertEqual(w1.session_id, "sess_alpha")
             self.assertEqual(w2.session_id, "sess_beta")
+
+
+class BootstrapUniversalTests(unittest.TestCase):
+    def test_ephemeral_jump_detection(self):
+        self.assertFalse(bootstrap.is_ephemeral_jump(""))
+        self.assertFalse(bootstrap.is_ephemeral_jump("ops@bastion.example.com:22"))
+        self.assertTrue(bootstrap.is_ephemeral_jump("user:TEMP_TOKEN@jump.example.com:2234"))
+        self.assertTrue(bootstrap.is_ephemeral_jump("jt_SESSION_ID@jump.example.com:2234"))
+
+    def test_remote_setup_script_has_noninteractive_proxy_and_pubkey(self):
+        script = bootstrap.build_remote_setup_script("ssh-ed25519 AAAA_TEST_KEY demo@pc", 7897)
+        self.assertIn("authorized_keys", script)
+        self.assertIn("AAAA_TEST_KEY", script)
+        self.assertIn("~/.curlrc", script)
+        self.assertIn("~/.wgetrc", script)
+        self.assertIn("~/.local-proxy.sh", script)
+        self.assertIn("/etc/environment", script)
+        self.assertIn("http://127.0.0.1:7897", script)
+
+    def test_upsert_ssh_config_direct_and_tunnel_idempotent(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "config"
+            cfg_file.write_text("Host github.com\n    User git\n", encoding="utf-8")
+
+            spec_direct = tunnel.parse_ssh_command("ssh -p 10021 root@gpu.example.com")
+            blk1 = bootstrap.format_ssh_config_block(
+                alias="my-gpu",
+                spec=spec_direct,
+                identity_file=Path.home() / ".ssh" / "id_ed25519",
+                mode="direct",
+                local_port=22222,
+                local_proxy_port=7897,
+                remote_proxy_port=7897,
+            )
+            bootstrap.upsert_ssh_config(cfg_file, "my-gpu", blk1)
+            txt1 = cfg_file.read_text(encoding="utf-8")
+            self.assertIn("Host github.com", txt1)
+            self.assertIn("Host my-gpu", txt1)
+            self.assertIn("RemoteForward 7897 127.0.0.1:7897", txt1)
+
+            # Re-upserting same alias updates port cleanly without duplicating Host block
+            blk2 = blk1.replace("Port 10021", "Port 10099")
+            bootstrap.upsert_ssh_config(cfg_file, "my-gpu", blk2)
+            txt2 = cfg_file.read_text(encoding="utf-8")
+            self.assertEqual(txt2.count("Host my-gpu"), 1)
+            self.assertIn("Port 10099", txt2)
+            self.assertNotIn("Port 10021", txt2)
+
+            # Tunnel mode block points to 127.0.0.1:22222
+            spec_tun = tunnel.parse_ssh_command("ssh -J user:TOK@jump.example.com:2234 root@10.0.0.9")
+            blk_tun = bootstrap.format_ssh_config_block(
+                alias="dev-tun",
+                spec=spec_tun,
+                identity_file=Path.home() / ".ssh" / "id_ed25519",
+                mode="tunnel",
+                local_port=22222,
+                local_proxy_port=7897,
+                remote_proxy_port=7897,
+            )
+            self.assertIn("HostName 127.0.0.1", blk_tun)
+            self.assertIn("Port 22222", blk_tun)
+
+    def test_askpass_context_creates_and_cleans_up_helper(self):
+        helper_path = None
+        with bootstrap.AskPassContext("demo-secret") as env:
+            self.assertEqual(env["SSH_ASKPASS_REQUIRE"], "force")
+            self.assertEqual(env["AGY_SSH_PASS"], "demo-secret")
+            helper_path = Path(env["SSH_ASKPASS"])
+            self.assertTrue(helper_path.is_file())
+        self.assertFalse(helper_path.exists())
 
 
 if __name__ == "__main__":

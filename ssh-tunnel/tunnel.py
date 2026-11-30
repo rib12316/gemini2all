@@ -119,8 +119,12 @@ def build_tunnel_argv(
     proxy_port: int = LOCAL_PROXY_PORT,
     remote_proxy_port: int = REMOTE_PROXY_PORT,
 ) -> list[str]:
-    default_key = Path.home() / ".ssh" / "id_rsa"
-    key_path = spec.identity or (str(default_key) if default_key.exists() else "")
+    ssh_dir = Path.home() / ".ssh"
+    default_key = next(
+        (p for p in (ssh_dir / "id_ed25519", ssh_dir / "id_rsa") if p.is_file()),
+        None,
+    )
+    key_path = spec.identity or (str(default_key) if default_key else "")
 
     argv = [
         "ssh",

@@ -4,8 +4,8 @@
 
 | 模块 | 作用 |
 | --- | --- |
-| [`ssh-tunnel/`](ssh-tunnel/) | 用一次临时 `ssh -J` 建立**持久本地 SSH 隧道**（`-L 22222`），并把本地 Clash Verge **反向代理**到远端（`-R 7897`） |
-| [`zcode-orchestrator/`](zcode-orchestrator/) | **Antigravity（设计 / 验收）+ ZCode GLM-5.4（执行）** 协作插件与调度器，本地 Windows 与远程 Linux 自动适配 |
+| [`ssh-tunnel/`](ssh-tunnel/) | **通用远程免密 + 本地代理反代一键初始化**（`bootstrap.py` / `Setup-Remote.cmd`）：新电脑刚装完 Antigravity 后，粘贴任意 SSH 命令（AutoDL/VPS 普通直连或临时跳板 `-J`）即可自动生成密钥、配好免密、打通反代加速远端后端下载并更新 `~/.ssh/config` |
+| [`zcode-orchestrator/`](zcode-orchestrator/) | **Antigravity（设计 / 验收）+ ZCode GLM-5.4（并行调研 / 编码）** 协作插件与调度器，本地 Windows 与远程 Linux 自动适配 |
 
 ## 架构联动
 
@@ -36,16 +36,19 @@
 
 ## 快速上手
 
-### 1. 持久隧道 + 远端代理
+### 1. 一键打通远程免密 + 反代高速下载后端（适配所有远程服务器）
 
 ```bash
 cd ssh-tunnel
-python tunnel.py ssh -J <user>:<TOKEN>@<jump-host>:<jump-port> -p <remote-ssh-port> <user>@<host>
+
+# AutoDL / 云服务器 / 内网穿透（自动走 direct 模式，写入 ~/.ssh/config 的 RemoteForward，无需挂窗口）
+python bootstrap.py --alias my-gpu ssh -p 10021 root@connect.example.com
+
+# 临时跳板 Token 平台（自动走 tunnel 持久隧道模式，仅用 1 次跳板连接即完成免密+反代并保活）
+python bootstrap.py --alias dev-remote ssh -J <user>:<TOKEN>@<jump-host>:<jump-port> -p <port> <user>@<host>
 ```
 
-在 `~/.ssh/config` 中添加 `dev-remote`（`HostName 127.0.0.1` / `Port 22222` / `IdentityFile ~/.ssh/id_rsa`），
-并在远端配置 `~/.curlrc`、`~/.wgetrc`、`/etc/environment` 指向 `127.0.0.1:7897`。
-详见 [ssh-tunnel/README.md](ssh-tunnel/README.md)。
+Windows 下也可直接双击 `ssh-tunnel/Setup-Remote.cmd` 按提示粘贴 SSH 命令与密码。详见 [ssh-tunnel/README.md](ssh-tunnel/README.md)。
 
 ### 2. 配置并部署编排器
 
