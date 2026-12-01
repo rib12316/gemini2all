@@ -28,11 +28,26 @@ description: >-
 
 ---
 
-## 调度脚本定位
+## 调度脚本定位与执行方式
 
 - Linux / macOS（远程 SSH）：`python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py ...`
 - Windows（本地）：`python "%USERPROFILE%\.gemini\config\plugins\zcode-glm-delegator\scripts\zcode_runner.py" ...`
 - 内置双 BigModel Key 自动负载均衡（`fanout` 默认开启）与 429 自动互备切换（超时 `rc=124` 不误切）。
+
+> **Windows 终端缺失 `powershell` 时的强制兜底规则（极其重要）**：
+> 如果本机 `run_command` 报错 `powershell: executable file not found in %PATH%`，**严禁因此放弃 `/glm` 或退回自己调研/编码**！
+> 必须立即改用 **`run_workflow`** 工具（内置独立 Python 进程，不依赖 `powershell`）直接调用 `zcode_runner.py`，模板如下：
+> ```python
+> import subprocess, sys
+> from pathlib import Path
+> runner = Path.home() / ".gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py"
+> r = subprocess.run(
+>     [sys.executable, str(runner), "fanout", "--cwd", r"<工作区路径>", "--tasks-file", r"<任务JSON路径>", "--mode", "plan", "--reasoning", "low", "--json"],
+>     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+> )
+> print("STDERR:\n", r.stderr)
+> print("STDOUT:\n", r.stdout)
+> ```
 
 ---
 
