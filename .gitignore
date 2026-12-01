@@ -1,6 +1,9 @@
 # ---- 凭据与本机私有配置（含真实 API Key / 运行时配置，严禁提交）----
 config.json
 **/config.json
+client_secret.json
+**/client_secret.json
+*token*.json
 zcode-builtin.json
 **/zcode-builtin.json
 .glm-mode

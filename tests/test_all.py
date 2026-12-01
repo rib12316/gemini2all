@@ -20,11 +20,14 @@ import argparse
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "ssh-tunnel"))
 sys.path.insert(0, str(REPO_ROOT / "zcode-orchestrator"))
+sys.path.insert(0, str(REPO_ROOT / "session-sync"))
 
 tunnel = importlib.import_module("tunnel")
 bootstrap = importlib.import_module("bootstrap")
 zcode_runner = importlib.import_module("zcode_runner")
 deploy = importlib.import_module("deploy")
+gdrive_client = importlib.import_module("gdrive_client")
+session_sync = importlib.import_module("sync")
 
 # Assembled at runtime so the banned fragments themselves never appear verbatim in this file.
 BANNED_FRAGMENTS = ["".join(parts) for parts in (
@@ -567,6 +570,171 @@ class BootstrapUniversalTests(unittest.TestCase):
             helper_path = Path(env["SSH_ASKPASS"])
             self.assertTrue(helper_path.is_file())
         self.assertFalse(helper_path.exists())
+
+
+class SessionSyncCrossDeviceTests(unittest.TestCase):
+    def _seed_surface_conv(
+        self,
+        gemini_root: Path,
+        surface: str,
+        cid: str,
+        title: str,
+        steps: int,
+        workspace_uri: str,
+        project_id: str = "",
+    ) -> None:
+        import sqlite3
+
+        s_root = gemini_root / surface
+        (s_root / "conversations").mkdir(parents=True, exist_ok=True)
+        (s_root / "annotations").mkdir(parents=True, exist_ok=True)
+        brain_c = s_root / "brain" / cid
+        (brain_c / ".system_generated" / "logs").mkdir(parents=True, exist_ok=True)
+        (brain_c / "browser_sandbox").mkdir(parents=True, exist_ok=True)
+
+        # Conversation SQLite DB in WAL mode
+        conv_db = s_root / "conversations" / f"{cid}.db"
+        c = sqlite3.connect(str(conv_db))
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, payload TEXT)")
+        for i in range(steps):
+            c.execute("INSERT OR REPLACE INTO steps (idx, payload) VALUES (?, ?)", (i, f"step-{i}"))
+        c.commit()
+        c.close()
+
+        # Brain user artifact + transcript + transient browser cache
+        (brain_c / "plan.md").write_text(f"# Plan for {title}\nSteps={steps}\n", encoding="utf-8")
+        (brain_c / ".system_generated" / "logs" / "transcript.jsonl").write_text('{"turn":1}\n', encoding="utf-8")
+        (brain_c / "browser_sandbox" / "hud.txt").write_text("transient", encoding="utf-8")
+        (s_root / "annotations" / f"{cid}.pbtxt").write_text(f'title: "{title}"\n', encoding="utf-8")
+
+        if project_id:
+            proj_dir = gemini_root / "config" / "projects"
+            proj_dir.mkdir(parents=True, exist_ok=True)
+            (proj_dir / f"{project_id}.json").write_text(
+                json.dumps({"id": project_id, "name": "demo", "folderUri": workspace_uri}),
+                encoding="utf-8",
+            )
+
+        sum_db = s_root / "conversation_summaries.db"
+        sc = sqlite3.connect(str(sum_db))
+        sc.executescript(session_sync.SUMMARY_TABLE_DDL)
+        sc.execute(
+            """INSERT OR REPLACE INTO conversation_summaries
+               (conversation_id, title, preview, step_count, last_modified_time,
+                workspace_uris, status, project_id, last_user_input_time, app_data_dir, raw_summary)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                cid,
+                title,
+                f"preview-{steps}",
+                steps,
+                f"2026-12-01 10:{steps:02d}:00+00:00",
+                json.dumps([workspace_uri]),
+                "CASCADE_RUN_STATUS_RUNNING",
+                project_id,
+                "2026-12-01 10:00:00+00:00",
+                surface,
+                b"\x08\x01rawproto",
+            ),
+        )
+        sc.commit()
+        sc.close()
+
+    def test_bidirectional_cross_pc_sync_and_conflict_guard(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            pc_a = base / "pc_a_gemini"
+            pc_b = base / "pc_b_gemini"
+            gdrive_dir = base / "fake_google_drive" / "AntigravitySessionSync"
+            backend = gdrive_client.LocalFolderBackend(gdrive_dir)
+
+            # Seed PC-A (both Desktop 2.0 and IDE) and PC-B (an independent local session)
+            self._seed_surface_conv(
+                pc_a,
+                "antigravity",
+                "conv-shared-1",
+                "Shared Feature",
+                steps=5,
+                workspace_uri="file:///c%3A/Users/alice/projects/demo",
+                project_id="proj-1",
+            )
+            self._seed_surface_conv(
+                pc_a,
+                "antigravity-ide",
+                "conv-ide-1",
+                "IDE Refactor",
+                steps=3,
+                workspace_uri="file:///c%3A/Users/alice/projects/demo",
+            )
+            self._seed_surface_conv(
+                pc_b,
+                "antigravity",
+                "conv-only-b",
+                "PC-B Local Chat",
+                steps=4,
+                workspace_uri="file:///c%3A/Users/bob/projects/other",
+            )
+
+            # 1. PC-A pushes to Google Drive
+            with mock.patch.object(session_sync, "home_file_uri", return_value="file:///c%3A/Users/alice"):
+                st1 = session_sync.do_push(backend, pc_a, ("antigravity", "antigravity-ide"))
+                self.assertEqual(st1["pushed"], 2)
+                # Second push with no changes is a 0-upload incremental no-op
+                st2 = session_sync.do_push(backend, pc_a, ("antigravity", "antigravity-ide"))
+                self.assertEqual(st2["pushed"], 0)
+                self.assertEqual(st2["skipped"], 2)
+
+            # 2. PC-B pulls from Google Drive (with automatic alice -> bob home URI remapping) & pushes its own session
+            with mock.patch.object(session_sync, "home_file_uri", return_value="file:///c%3A/Users/bob"):
+                pull_b = session_sync.do_pull(
+                    backend, pc_b, ("antigravity", "antigravity-ide"), force_while_running=True
+                )
+                self.assertEqual(pull_b["pulled"], 2)
+                push_b = session_sync.do_push(backend, pc_b, ("antigravity", "antigravity-ide"))
+                self.assertEqual(push_b["pushed"], 1)  # conv-only-b uploaded!
+
+            # Verify PC-B received artifacts, transient browser_sandbox excluded, status normalized to IDLE, and URI remapped!
+            self.assertTrue((pc_b / "antigravity" / "brain" / "conv-shared-1" / "plan.md").is_file())
+            self.assertFalse((pc_b / "antigravity" / "brain" / "conv-shared-1" / "browser_sandbox").exists())
+            self.assertTrue((pc_b / "antigravity-ide" / "conversations" / "conv-ide-1.db").is_file())
+
+            proj_b = (pc_b / "config" / "projects" / "proj-1.json").read_text(encoding="utf-8")
+            self.assertIn("Users/bob/projects/demo", proj_b)
+
+            conn_b = sqlite3.connect(str(pc_b / "antigravity" / "conversation_summaries.db"))
+            row_b = conn_b.execute(
+                "SELECT step_count, workspace_uris, status, raw_summary FROM conversation_summaries WHERE conversation_id='conv-shared-1'"
+            ).fetchone()
+            conn_b.close()
+            self.assertEqual(row_b[0], 5)
+            self.assertIn("Users/bob/projects/demo", row_b[1])
+            self.assertEqual(row_b[2], "CASCADE_RUN_STATUS_IDLE")
+            self.assertEqual(row_b[3], b"\x08\x01rawproto")
+
+            # 3. PC-B continues conv-shared-1 to 12 steps and pushes; PC-A must NOT overwrite 12 with stale 5!
+            self._seed_surface_conv(
+                pc_b,
+                "antigravity",
+                "conv-shared-1",
+                "Shared Feature",
+                steps=12,
+                workspace_uri="file:///c%3A/Users/bob/projects/demo",
+                project_id="proj-1",
+            )
+            with mock.patch.object(session_sync, "home_file_uri", return_value="file:///c%3A/Users/bob"):
+                self.assertEqual(session_sync.do_push(backend, pc_b, ("antigravity",))["pushed"], 1)
+
+            with mock.patch.object(session_sync, "home_file_uri", return_value="file:///c%3A/Users/alice"):
+                stale_push = session_sync.do_push(backend, pc_a, ("antigravity",))
+                self.assertEqual(stale_push["pushed"], 0)
+                self.assertEqual(stale_push["remote_ahead"], 1)
+                catchup_pull = session_sync.do_pull(
+                    backend, pc_a, ("antigravity",), force_while_running=True
+                )
+                self.assertEqual(catchup_pull["pulled"], 2)  # upgraded conv-shared-1 (12 steps) + conv-only-b!
 
 
 if __name__ == "__main__":

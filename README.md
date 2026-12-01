@@ -1,11 +1,12 @@
 # gemini2all
 
-把 AI 编码助手接到任意开发机的两件套：一条持久 SSH 隧道 + 一套双智能体协作调度。全部基于 Python 标准库，无需第三方依赖。
+面向 Antigravity 的跨机开发三件套：远程免密与反代引导 + 双智能体省额度协作 + 同账号跨设备会话同步。全部基于 Python 标准库，无需第三方依赖。
 
 | 模块 | 作用 |
 | --- | --- |
 | [`ssh-tunnel/`](ssh-tunnel/) | **通用远程免密 + 本地代理反代一键初始化**（`bootstrap.py` / `Setup-Remote.cmd`）：新电脑刚装完 Antigravity 后，粘贴任意 SSH 命令（AutoDL/VPS 普通直连或临时跳板 `-J`）即可自动生成密钥、配好免密、打通反代加速远端后端下载并更新 `~/.ssh/config` |
 | [`zcode-orchestrator/`](zcode-orchestrator/) | **Antigravity（设计 / 验收）+ ZCode GLM-5.4（并行调研 / 编码）** 协作插件与调度器，本地 Windows 与远程 Linux 自动适配 |
+| [`session-sync/`](session-sync/) | **同账号跨电脑会话与 Artifacts 增量同步**（`sync.py` / `Sync-Sessions.cmd`）：通过 Google 云盘（挂载盘零配置或直连 REST API）双向同步桌面端 2.0 与 Antigravity IDE 会话、Artifacts 与路径映射 |
 
 ## 架构联动
 
@@ -68,6 +69,20 @@ python zcode_runner.py doctor           # 自检
 - 对话中显式输入 `/glm <需求>`；
 - 或为项目开启标记：`python zcode_runner.py toggle on --cwd <项目目录>`（关闭：`toggle off`）；
 - 或通过安装 / 禁用 `zcode-glm-delegator` 插件做整机级开关。
+
+### 4. 换电脑时同步 Antigravity 会话与 Artifacts（Google 云盘）
+
+```bash
+cd session-sync
+
+# 查看本机与云盘会话差异（自动识别 Google 云端硬盘桌面版挂载盘，或使用 auth 直连 API）
+python sync.py status
+
+# 双向增量同步（pull 时请先关闭 Antigravity；Windows 可直接双击 Sync-Sessions.cmd）
+python sync.py sync
+```
+
+详见 [session-sync/README.md](session-sync/README.md)。
 
 ## 运行测试
 
