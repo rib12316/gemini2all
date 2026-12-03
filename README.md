@@ -2,10 +2,12 @@
 
 面向 Antigravity 的跨机开发三件套：远程免密与反代引导 + 双智能体省额度协作 + 同账号跨设备会话同步。全部基于 Python 标准库，无需第三方依赖。
 
+> **新会话 / AI Agent 速查手册**：直接参考根目录 [`AGENT_GUIDE.md`](AGENT_GUIDE.md) 或运行 `python ssh-tunnel/bootstrap.py --install-skill` 将免密与反代 SOP 安装为本机全局 Antigravity Skill（`ssh-bootstrap`）。
+
 | 模块 | 作用 |
 | --- | --- |
-| [`ssh-tunnel/`](ssh-tunnel/) | **通用远程免密 + 本地代理反代一键初始化**（`bootstrap.py` / `Setup-Remote.cmd`）：新电脑刚装完 Antigravity 后，粘贴任意 SSH 命令（AutoDL/VPS 普通直连或临时跳板 `-J`）即可自动生成密钥、配好免密、打通反代加速远端后端下载并更新 `~/.ssh/config` |
-| [`zcode-orchestrator/`](zcode-orchestrator/) | **Antigravity（设计 / 验收）+ ZCode GLM-5.4（并行调研 / 编码）** 协作插件与调度器，本地 Windows 与远程 Linux 自动适配 |
+| [`ssh-tunnel/`](ssh-tunnel/) | **通用远程免密 + 本地代理反代一键初始化**（`bootstrap.py` / `Setup-Remote.cmd` / `skill/SKILL.md`）：自动适配 AutoDL/VPS 直连、`ContainerSSH` 网关（超算互联网）、隔离容器反向隧道（沐曦/傲飞）、临时跳板 `-J` 与 Windows VPN/Clash `--bypass-proxy` 绕过 |
+| [`zcode-orchestrator/`](zcode-orchestrator/) | **Antigravity（设计 / 验收）+ ZCode GLM-5.4（并行调研 / 编码）** 协作插件与调度器，本地 Windows 与远程 Linux（自动发现 conda `python3` + 国内 `npmmirror` 极速装 Node 24）自动适配 |
 | [`session-sync/`](session-sync/) | **同账号跨电脑会话与 Artifacts 增量同步**（`sync.py` / `Sync-Sessions.cmd`）：通过 Google 云盘（挂载盘零配置或直连 REST API）双向同步桌面端 2.0 与 Antigravity IDE 会话、Artifacts 与路径映射 |
 
 ## 架构联动

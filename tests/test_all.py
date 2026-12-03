@@ -737,5 +737,54 @@ class SessionSyncCrossDeviceTests(unittest.TestCase):
                 self.assertEqual(catchup_pull["pulled"], 2)  # upgraded conv-shared-1 (12 steps) + conv-only-b!
 
 
+class UpgradeRegressionTests(unittest.TestCase):
+    def test_tunnel_pause_handles_eof_safely(self):
+        fake_stdin = mock.MagicMock()
+        fake_stdin.isatty.return_value = True
+        with mock.patch.object(sys, "stdin", fake_stdin), mock.patch("builtins.input", side_effect=EOFError):
+            tunnel.pause("press enter")  # must not raise
+
+    def test_bootstrap_container_reverse_tunnel_script(self):
+        script = bootstrap.build_container_reverse_tunnel_script(
+            pub_key="ssh-rsa AAAAB3Nza test@host",
+            jump_user="alice",
+            jump_internal_ip="10.7.100.13",
+            reverse_port=23405,
+            container_ssh_port=2222,
+            proxy_port=7897,
+            persist_dir="/private/xx",
+        )
+        self.assertIn("Port 2222", script)
+        self.assertIn("ssh-rsa AAAAB3Nza test@host", script)
+        self.assertIn("-R 23405:127.0.0.1:2222 alice@10.7.100.13", script)
+        self.assertIn("/private/xx/.ssh_muxi/id_ed25519", script)
+        self.assertIn("http://127.0.0.1:7897", script)
+
+    def test_bootstrap_install_antigravity_skill(self):
+        with tempfile.TemporaryDirectory() as td:
+            dest = bootstrap.install_antigravity_skill(Path(td))
+            self.assertTrue(dest.is_file())
+            txt = dest.read_text(encoding="utf-8")
+            self.assertIn("name: ssh-bootstrap", txt)
+            self.assertIn("ContainerSSH", txt)
+
+    def test_bootstrap_askpass_cmd_fallback_uses_delayed_expansion(self):
+        with tempfile.TemporaryDirectory() as td:
+            ctx = bootstrap.AskPassContext("p&w%1^2|3")
+            with mock.patch.object(Path, "is_file", return_value=False):
+                helper = ctx._build_windows_helper(Path(td))
+            self.assertEqual(helper.name, "askpass.cmd")
+            body = helper.read_text(encoding="utf-8")
+            self.assertIn("EnableDelayedExpansion", body)
+            self.assertIn("!AGY_SSH_PASS!", body)
+
+    def test_deploy_remote_script_has_conda_python_and_npmmirror_noproxy(self):
+        src = (REPO_ROOT / "zcode-orchestrator" / "deploy.py").read_text(encoding="utf-8")
+        self.assertIn("/root/miniconda3/bin/python3", src)
+        self.assertIn("curl --noproxy '*'", src)
+        self.assertIn("https://npmmirror.com/mirrors/node/", src)
+        self.assertIn("def resolve_config_path", src)
+
+
 if __name__ == "__main__":
     unittest.main()

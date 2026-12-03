@@ -29,7 +29,20 @@ PLACEHOLDER_PREFIX = "YOUR_"
 EXIT_CONFIG_NOT_READY = 2
 
 
-def check_deploy_config(project_root: Path | None = None) -> int:
+def resolve_config_path(project_root: Path | None = None, allow_global_fallback: bool = False) -> Path | None:
+    """Locate config.json next to deploy.py; optionally fall back to installed global plugin for remote deploys."""
+    root = PROJECT_ROOT if project_root is None else Path(project_root)
+    local_cfg = root / "config.json"
+    if local_cfg.is_file():
+        return local_cfg
+    if allow_global_fallback and project_root is None:
+        global_cfg = Path.home() / ".gemini" / "config" / "plugins" / PLUGIN_NAME / "config.json"
+        if global_cfg.is_file():
+            return global_cfg
+    return None
+
+
+def check_deploy_config(project_root: Path | None = None, allow_global_fallback: bool = False) -> int:
     """Validate config.json before anything is deployed.
 
     Returns 0 when the file can be shipped. A missing or unparsable file prints an
@@ -37,9 +50,10 @@ def check_deploy_config(project_root: Path | None = None) -> int:
     non-zero exit code; keys left as template placeholders only produce a warning.
     """
     root = PROJECT_ROOT if project_root is None else Path(project_root)
-    cfg_path = root / "config.json"
-    if not cfg_path.is_file():
-        print(f"[错误] 未找到配置文件: {cfg_path}", file=sys.stderr)
+    cfg_path = resolve_config_path(project_root, allow_global_fallback=allow_global_fallback)
+    if cfg_path is None:
+        expected = root / "config.json"
+        print(f"[错误] 未找到配置文件: {expected}", file=sys.stderr)
         print("请先完成以下步骤，再重新运行 deploy.py：", file=sys.stderr)
         print("  1. 将 config.example.json 复制为 config.json；", file=sys.stderr)
         print("  2. 编辑 config.json，把其中的占位符替换为你自己的 BigModel Coding Plan API Key。", file=sys.stderr)
@@ -91,7 +105,9 @@ def stage_plugin_dir(target_dir: Path, include_builtin: bool = True) -> None:
     scripts_dir = target_dir / "scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(PROJECT_ROOT / "zcode_runner.py", scripts_dir / "zcode_runner.py")
-    shutil.copy2(PROJECT_ROOT / "config.json", target_dir / "config.json")
+    cfg_src = resolve_config_path() or (PROJECT_ROOT / "config.json")
+    if cfg_src.resolve() != (target_dir / "config.json").resolve():
+        shutil.copy2(cfg_src, target_dir / "config.json")
 
     if include_builtin:
         _, builtin = find_local_zcode_assets()
@@ -136,12 +152,14 @@ def deploy_remote(
 ) -> int:
     print(f"[远程部署] 目标 SSH 主机: {ssh_host}")
 
-    # 1. Check basic connectivity & remote python3/node(>=24)/zcode
+    # 1. Check basic connectivity & remote python3 (incl. AutoDL/conda paths)/node(>=24)/zcode
     probe_script = (
         "echo HOST=$(hostname); "
         "echo ARCH=$(uname -m); "
-        "echo PY=$(command -v python3 || true); "
-        "NODE_BIN=$(command -v node || ls -1 ~/.local/bin/node ~/.nvm/versions/node/*/bin/node 2>/dev/null | head -n1 || true); "
+        "PY_BIN=$(command -v python3 || ls -1 /root/miniconda3/bin/python3 /opt/conda/bin/python3 /usr/local/bin/python3 /usr/bin/python3 2>/dev/null | head -n1 || true); "
+        "if [ -n \"$PY_BIN\" ] && ! command -v python3 >/dev/null 2>&1 && [ -w /usr/local/bin ]; then ln -sf \"$PY_BIN\" /usr/local/bin/python3 2>/dev/null || true; fi; "
+        "echo PY=$PY_BIN; "
+        "NODE_BIN=$(ls -1 ~/.local/bin/node 2>/dev/null || command -v node || ls -1 ~/.nvm/versions/node/*/bin/node 2>/dev/null | head -n1 || true); "
         "echo NODE=$NODE_BIN; "
         "if [ -n \"$NODE_BIN\" ]; then echo NODE_VER=$($NODE_BIN -v 2>/dev/null || true); else echo NODE_VER=; fi; "
         "echo ZCODE=$(command -v zcode || true); "
@@ -168,12 +186,13 @@ def deploy_remote(
 
     # 2. Pack plugin + runner + config + builtin json
     cjs_path, builtin_path = find_local_zcode_assets()
+    cfg_src = resolve_config_path(allow_global_fallback=True) or (PROJECT_ROOT / "config.json")
     plugin_files: list[tuple[Path, str]] = [
         (PROJECT_ROOT / "plugin" / "plugin.json", f"{PLUGIN_NAME}/plugin.json"),
         (PROJECT_ROOT / "plugin" / "README.md", f"{PLUGIN_NAME}/README.md"),
         (PROJECT_ROOT / "plugin" / "skills" / "glm" / "SKILL.md", f"{PLUGIN_NAME}/skills/glm/SKILL.md"),
         (PROJECT_ROOT / "zcode_runner.py", f"{PLUGIN_NAME}/scripts/zcode_runner.py"),
-        (PROJECT_ROOT / "config.json", f"{PLUGIN_NAME}/config.json"),
+        (cfg_src, f"{PLUGIN_NAME}/config.json"),
     ]
     if builtin_path:
         plugin_files.append((builtin_path, f"{PLUGIN_NAME}/zcode-builtin.json"))
@@ -233,20 +252,23 @@ def deploy_remote(
                 file=sys.stderr,
             )
             return 1
+        py_remote = info.get("PY") or "python3"
         print(f"\n[安装] 远端需要 Node.js >= 24（当前: {info.get('NODE_VER') or '未安装'}），正在自动安装 Node 24 LTS ({info.get('ARCH')})...")
         install_node_script = (
             "set -e\n"
+            f"PY_BIN={py_remote}\n"
             "ARCH=$(uname -m)\n"
             "case \"$ARCH\" in\n"
             "  x86_64) NARCH=\"x64\" ;;\n"
             "  aarch64|arm64) NARCH=\"arm64\" ;;\n"
             "  *) echo \"Unsupported arch: $ARCH\"; exit 1 ;;\n"
             "esac\n"
-            "VER=$(curl -fsSL https://npmmirror.com/mirrors/node/index.json | python3 -c "
+            "VER=$( (curl --noproxy '*' -fsSL --max-time 20 https://npmmirror.com/mirrors/node/index.json "
+            "|| curl -fsSL --max-time 20 https://nodejs.org/dist/index.json) | \"$PY_BIN\" -c "
             "\"import sys,json; data=json.load(sys.stdin); print(next(x['version'] for x in data if x['version'].startswith('v24.')))\")\n"
             "TAR=\"node-${VER}-linux-${NARCH}.tar.xz\"\n"
             "echo \"Downloading ${TAR}...\"\n"
-            "curl -fSL --connect-timeout 15 --max-time 180 -o \"/tmp/${TAR}\" \"https://npmmirror.com/mirrors/node/${VER}/${TAR}\" "
+            "curl --noproxy '*' -fSL --connect-timeout 15 --max-time 120 -o \"/tmp/${TAR}\" \"https://npmmirror.com/mirrors/node/${VER}/${TAR}\" "
             "|| curl -fSL --connect-timeout 15 --max-time 180 -o \"/tmp/${TAR}\" \"https://nodejs.org/dist/${VER}/${TAR}\"\n"
             "rm -rf ~/.local/node-dist && mkdir -p ~/.local/node-dist ~/.local/bin\n"
             "tar -xJf \"/tmp/${TAR}\" -C ~/.local/node-dist --strip-components=1\n"
@@ -254,6 +276,7 @@ def deploy_remote(
             "ln -sf ~/.local/node-dist/bin/node ~/.local/bin/node\n"
             "ln -sf ~/.local/node-dist/bin/npm ~/.local/bin/npm\n"
             "ln -sf ~/.local/node-dist/bin/npx ~/.local/bin/npx\n"
+            "grep -qF '$HOME/.local/bin' ~/.bashrc 2>/dev/null || sed -i '1i export PATH=\"$HOME/.local/bin:$PATH\"' ~/.bashrc\n"
             "echo \"Installed Node: $(~/.local/bin/node -v)\"\n"
         )
         inst = subprocess.run(["ssh", ssh_host, install_node_script])
@@ -262,12 +285,13 @@ def deploy_remote(
             return inst.returncode
 
     # 4. Run remote doctor check
+    py_remote = info.get("PY") or "python3"
     live_flag = " --live" if live_test else ""
     print("\n[自检] 正在远端执行 doctor 检查...")
     doc = subprocess.run(
         [
             "ssh", ssh_host,
-            f"python3 ~/.gemini/config/plugins/{PLUGIN_NAME}/scripts/zcode_runner.py doctor{live_flag}",
+            f"PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\" {py_remote} ~/.gemini/config/plugins/{PLUGIN_NAME}/scripts/zcode_runner.py doctor{live_flag}",
         ]
     )
     return doc.returncode
@@ -293,7 +317,7 @@ def main() -> int:
     p_rem.add_argument("--live", action="store_true", help="部署后在远端执行 GLM-5.4 真实连通性测试")
 
     args = parser.parse_args()
-    rc = check_deploy_config()
+    rc = check_deploy_config(allow_global_fallback=(args.target == "remote"))
     if rc:
         return rc
     if args.target == "local":

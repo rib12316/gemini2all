@@ -185,7 +185,10 @@ def build_parser() -> argparse.ArgumentParser:
 def pause(message: str = "\n按回车退出...") -> None:
     """Keep the console window open for the user; no-op when stdin is not interactive."""
     if getattr(sys.stdin, "isatty", lambda: False)():
-        input(message)
+        try:
+            input(message)
+        except (EOFError, RuntimeError, KeyboardInterrupt):
+            pass
 
 
 def verify_tunnel(alias: str = DEFAULT_ALIAS, proxy_port: int = LOCAL_PROXY_PORT):

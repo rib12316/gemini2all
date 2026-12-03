@@ -284,9 +284,12 @@ class AskPassContext:
             if res.returncode == 0 and exe_file.is_file():
                 return exe_file
 
-        # Fallback .cmd wrapper if csc.exe is unavailable
+        # Fallback .cmd wrapper if csc.exe is unavailable (delayed expansion protects &, %, ^, |, <, >)
         cmd_file = tdir / "askpass.cmd"
-        cmd_file.write_text("@echo off\r\necho %AGY_SSH_PASS%\r\n", encoding="utf-8")
+        cmd_file.write_text(
+            "@echo off\r\nsetlocal EnableDelayedExpansion\r\necho(!AGY_SSH_PASS!\r\n",
+            encoding="utf-8",
+        )
         return cmd_file
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -411,7 +414,132 @@ def run_remote_bootstrap_over_ssh(
         )
 
 
-def verify_alias(alias: str, check_proxy: bool, proxy_port: int | None) -> bool:
+def add_windows_proxy_bypass(entries: list[str]) -> tuple[list[str], str]:
+    """Add host/CIDR wildcards (e.g. `12.8.*`) to Windows ProxyOverride and refresh WinINet."""
+    if os.name != "nt":
+        raise RuntimeError("--bypass-proxy 仅支持 Windows 系统代理注册表。")
+    import ctypes
+    import winreg
+
+    reg_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+        try:
+            cur_override, reg_type = winreg.QueryValueEx(key, "ProxyOverride")
+        except FileNotFoundError:
+            cur_override, reg_type = "<local>", winreg.REG_SZ
+        parts = [p.strip() for p in str(cur_override).split(";") if p.strip()]
+        added: list[str] = []
+        for raw in entries:
+            item = raw.strip()
+            if not item or item in parts:
+                continue
+            if "<local>" in parts:
+                parts.insert(parts.index("<local>"), item)
+            else:
+                parts.append(item)
+            added.append(item)
+        new_override = ";".join(parts)
+        if added:
+            winreg.SetValueEx(key, "ProxyOverride", 0, reg_type, new_override)
+
+    wininet = ctypes.windll.wininet
+    wininet.InternetSetOptionW(0, 39, 0, 0)  # INTERNET_OPTION_SETTINGS_CHANGED
+    wininet.InternetSetOptionW(0, 37, 0, 0)  # INTERNET_OPTION_REFRESH
+    return added, new_override
+
+
+def detect_containerssh_gateway(alias: str) -> bool:
+    """Detect ContainerSSH / platform-managed SSH gateways that ignore container authorized_keys."""
+    try:
+        res = subprocess.run(
+            ["ssh", "-v", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", alias, "true"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        return "containerssh" in (res.stderr or "").lower()
+    except Exception:
+        return False
+
+
+def build_container_reverse_tunnel_script(
+    pub_key: str,
+    jump_user: str,
+    jump_internal_ip: str,
+    reverse_port: int = 23405,
+    container_ssh_port: int = 2222,
+    proxy_port: int = REMOTE_PROXY_PORT,
+    persist_dir: str = "/private/xx",
+) -> str:
+    """Generate a self-healing container startup script for isolated K8s/HPC clusters (e.g. Muxi/Aofei)."""
+    key_dir = f"{persist_dir.rstrip('/')}/.ssh_muxi"
+    proxy_url = f"http://127.0.0.1:{proxy_port}"
+    no_proxy = f"localhost,127.0.0.1,::1,{jump_internal_ip}"
+    return (
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        "which sshd >/dev/null 2>&1 || (apt-get update && apt-get install -y openssh-server)\n"
+        "mkdir -p /run/sshd ~/.ssh && chmod 700 ~/.ssh\n"
+        f"grep -q '^Port {container_ssh_port}' /etc/ssh/sshd_config || echo 'Port {container_ssh_port}' >> /etc/ssh/sshd_config\n"
+        "grep -q '^PermitRootLogin yes' /etc/ssh/sshd_config || echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config\n"
+        "grep -q '^PubkeyAuthentication yes' /etc/ssh/sshd_config || echo 'PubkeyAuthentication yes' >> /etc/ssh/sshd_config\n"
+        "grep -q '^AllowTcpForwarding yes' /etc/ssh/sshd_config || echo 'AllowTcpForwarding yes' >> /etc/ssh/sshd_config\n"
+        "ssh-keygen -A >/dev/null 2>&1 || true\n"
+        f"PUB_KEY={_sh_single_quote(pub_key)}\n"
+        'grep -qxF "$PUB_KEY" ~/.ssh/authorized_keys 2>/dev/null || printf "%s\\n" "$PUB_KEY" >> ~/.ssh/authorized_keys\n'
+        "chmod 600 ~/.ssh/authorized_keys\n"
+        "pgrep -x sshd >/dev/null 2>&1 || /usr/sbin/sshd\n\n"
+        "cat <<'EOF' > ~/.curlrc\n"
+        f"proxy = {proxy_url}\n"
+        f"noproxy = {no_proxy}\n"
+        "EOF\n"
+        "cat <<'EOF' > ~/.wgetrc\n"
+        "use_proxy = on\n"
+        f"http_proxy = {proxy_url}\n"
+        f"https_proxy = {proxy_url}\n"
+        f"no_proxy = {no_proxy}\n"
+        "EOF\n"
+        "cat <<'EOF' > ~/.local-proxy.sh\n"
+        f"export http_proxy={proxy_url} https_proxy={proxy_url} all_proxy=socks5h://127.0.0.1:{proxy_port}\n"
+        f"export HTTP_PROXY={proxy_url} HTTPS_PROXY={proxy_url} ALL_PROXY=socks5h://127.0.0.1:{proxy_port}\n"
+        f"export no_proxy={no_proxy} NO_PROXY={no_proxy}\n"
+        "EOF\n"
+        "grep -qF '.local-proxy.sh' ~/.bashrc 2>/dev/null || sed -i '1i [ -f ~/.local-proxy.sh ] && . ~/.local-proxy.sh' ~/.bashrc\n\n"
+        f"mkdir -p {key_dir} && chmod 700 {key_dir}\n"
+        f'if [ ! -f "{key_dir}/id_ed25519" ]; then\n'
+        f'  ssh-keygen -t ed25519 -N "" -C "container-reverse-tunnel" -f "{key_dir}/id_ed25519" >/dev/null\n'
+        "fi\n"
+        f'chmod 600 "{key_dir}/id_ed25519"\n'
+        f"if ! pgrep -f '{reverse_port}:127.0.0.1:{container_ssh_port}' >/dev/null 2>&1; then\n"
+        f"  nohup bash -c 'while true; do ssh -N -i {key_dir}/id_ed25519 -o StrictHostKeyChecking=no "
+        f"-o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes "
+        f"-R {reverse_port}:127.0.0.1:{container_ssh_port} {jump_user}@{jump_internal_ip}; sleep 5; done' >/tmp/ssh_reverse_tunnel.log 2>&1 &\n"
+        "fi\n"
+        'echo "CONTAINER_SSH_AND_TUNNEL_READY"\n'
+    )
+
+
+def install_antigravity_skill(skill_root: Path | None = None) -> Path:
+    """Install ssh-tunnel/skill/SKILL.md into the user's global Antigravity skills directory."""
+    src = Path(__file__).resolve().parent / "skill" / "SKILL.md"
+    if not src.is_file():
+        raise FileNotFoundError(f"未找到 Skill 源文件: {src}")
+    dest_dir = (skill_root or (Path.home() / ".gemini" / "antigravity" / "skills")) / "ssh-bootstrap"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / "SKILL.md"
+    shutil.copy2(src, dest)
+    return dest
+
+
+def verify_alias(
+    alias: str,
+    check_proxy: bool,
+    proxy_port: int | None,
+    pub_key: str = "",
+    password: str = "",
+) -> bool:
     print(f"\n[验收] 正在测试 `ssh {alias}` 免密登录...")
     res = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=12", alias, "hostname"],
@@ -421,42 +549,73 @@ def verify_alias(alias: str, check_proxy: bool, proxy_port: int | None) -> bool:
         errors="replace",
         timeout=20,
     )
+    is_containerssh = False
     if res.returncode != 0:
-        print(f"[失败] 免密登录未通过: {res.stderr.strip()}", file=sys.stderr)
-        return False
-    print(f"[OK] 免密登录成功！远端主机: {res.stdout.strip()}")
+        if detect_containerssh_gateway(alias):
+            is_containerssh = True
+            print("[提示] 检测到目标为 ContainerSSH 平台网关（如超算互联网 SCNet），网关在进入容器前校验平台端公钥，")
+            print("       不会读取容器内的 ~/.ssh/authorized_keys。请将下方本机公钥粘贴到平台网页端「SSH 密钥管理」即可免密：")
+            if pub_key:
+                print(f"\n{pub_key}\n")
+        else:
+            print(f"[失败] 免密登录未通过: {res.stderr.strip()}", file=sys.stderr)
+            return False
+    else:
+        print(f"[OK] 免密登录成功！远端主机: {res.stdout.strip()}")
 
     if check_proxy:
-        p_res = subprocess.run(
-            [
-                "ssh",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=12",
-                alias,
-                "curl -sI --max-time 8 https://www.google.com | head -n 1",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-        )
-        first = p_res.stdout.strip()
-        if p_res.returncode == 0 and first:
-            print(f"[OK] 远端反代下载加速已生效 (本地端口 {proxy_port}): {first}")
-        else:
-            print(
-                f"[提示] 远端 curl 测试未返回 HTTP 200（请确认本机代理软件已启动并监听 127.0.0.1:{proxy_port}）"
+        proxy_cmd = ["ssh", "-o", "ConnectTimeout=12", alias, "curl -sI --max-time 8 https://github.com | head -n 1"]
+        if not is_containerssh:
+            proxy_cmd.insert(1, "-o")
+            proxy_cmd.insert(2, "BatchMode=yes")
+            p_res = subprocess.run(
+                proxy_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
             )
+        elif password:
+            with AskPassContext(password) as env:
+                p_res = subprocess.run(
+                    [
+                        "ssh",
+                        "-o",
+                        "PreferredAuthentications=password,keyboard-interactive",
+                        "-o",
+                        "PubkeyAuthentication=no",
+                        "-o",
+                        "ConnectTimeout=12",
+                        alias,
+                        "curl -sI --max-time 8 https://github.com | head -n 1",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                    env=env,
+                )
+        else:
+            p_res = None
+
+        if p_res is not None:
+            first = p_res.stdout.strip()
+            if p_res.returncode == 0 and first:
+                print(f"[OK] 远端反代下载加速已生效 (本地端口 {proxy_port}): {first}")
+            else:
+                print(
+                    f"[提示] 远端 curl 测试未返回 HTTP 200（请确认本机代理软件已启动并监听 127.0.0.1:{proxy_port}）"
+                )
     return True
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bootstrap.py",
-        description="新机器/新服务器一键免密 + Antigravity 后端反代加速配置工具（自动适配普通直连与临时跳板）",
+        description="新机器/新服务器一键免密 + Antigravity 后端反代加速配置工具（自动适配普通直连、ContainerSSH 与临时跳板）",
         allow_abbrev=False,
     )
     parser.add_argument("--alias", help="写入 ~/.ssh/config 的主机别名（默认根据地址自动生成）")
@@ -472,6 +631,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--remote-proxy-port", type=int, default=REMOTE_PROXY_PORT, help=f"远端反代监听端口（默认 {REMOTE_PROXY_PORT}）")
     parser.add_argument("--no-proxy", action="store_true", help="仅配置免密登录，不配置反向代理")
     parser.add_argument("--ssh-config", help="自定义 ~/.ssh/config 路径（默认 ~/.ssh/config）")
+    parser.add_argument(
+        "--bypass-proxy",
+        help="Windows 快捷工具：将分号分隔的内网网段加入系统代理绕过列表（如 \"12.8.*;60.28.74.250\"）并立即刷新生效",
+    )
+    parser.add_argument(
+        "--install-skill",
+        action="store_true",
+        help="将 ssh-bootstrap Skill 安装到本机全局 ~/.gemini/antigravity/skills/ 目录，供所有新会话自动调用",
+    )
     return parser
 
 
@@ -484,6 +652,20 @@ def main() -> int:
                 pass
 
     args, ssh_tokens = build_parser().parse_known_args()
+
+    if args.install_skill:
+        dest = install_antigravity_skill()
+        print(f"[OK] 已安装全局 Antigravity Skill: {dest}")
+        if not ssh_tokens and not args.bypass_proxy:
+            return 0
+
+    if args.bypass_proxy:
+        entries = [x.strip() for x in re.split(r"[;,]+", args.bypass_proxy) if x.strip()]
+        added, new_override = add_windows_proxy_bypass(entries)
+        print(f"[OK] 已更新 Windows 系统代理绕过列表 (新增: {added or '无，均已存在'})")
+        print(f"     ProxyOverride = {new_override}")
+        if not ssh_tokens:
+            return 0
 
     print("=" * 70)
     print("  Antigravity 远程免密 + 本地代理反代 一键初始化工具")
@@ -583,7 +765,7 @@ def main() -> int:
         upsert_ssh_config(ssh_cfg_path, alias, block)
         print(f"[OK] 已更新本机配置: {ssh_cfg_path} (Host {alias})")
 
-        ok = verify_alias(alias, check_proxy=not args.no_proxy, proxy_port=local_proxy_port)
+        ok = verify_alias(alias, check_proxy=not args.no_proxy, proxy_port=local_proxy_port, pub_key=pub_key, password=password)
         print("\n" + "=" * 70)
         print(f"  配置完成！现在直接打开 Antigravity / IDE 连接 `{alias}` 即可：")
         print("  - 免密直连（无需再输密码，也无需保持本窗口运行）")
