@@ -67,6 +67,18 @@ python bootstrap.py --alias <别名> --password "<密码>" ssh -p <端口> <用�
 
 ---
 
+### 场景 F：断网 / 休眠重连后远端 IDE 报 `context deadline exceeded` 或 `connection refused`
+- **原因**：IDE 自带 SSH 抢占或僵尸化远端反代端口，断网后旧连接未释放、无自动重连。
+- **一劳永逸方案（`proxy_keeper.py` 断网自愈守护）**：
+  1. 在远端 `Machine/settings.json` 与 `/etc/environment` 使用独立反代端口（如 `17897`，与 IDE SSH 解耦，移除 `~/.ssh/config` 中同端口的 `RemoteForward`）；
+  2. 启动并注册开机静默自启守护：
+     ```bash
+     python ssh-tunnel/proxy_keeper.py --hosts <别名1> <别名2> --local-port 7897 --remote-port 17897 --install-startup
+     ```
+  3. 断网重连后自动用纯 Python `/proc/net/tcp` 清理远端僵尸端口并重绑隧道，每 60 秒自动探活。
+
+---
+
 ## 安全与验收底线
 1. **绝不把真实密码、私钥或 API Key 写入仓库文件**；临时 askpass 文件必须在执行后自动删除。
 2. 每次配置完成后必须给出实测结果：免密登录主机名 + 远端经 `7897` 访问 `https://github.com` 的 HTTP 状态码。

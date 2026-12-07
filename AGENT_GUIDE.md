@@ -23,6 +23,11 @@
   ```bash
   python ssh-tunnel/bootstrap.py --bypass-proxy "12.8.*;60.28.74.250;123.150.16.130"
   ```
+- **断网 / 休眠自愈反代守护（一劳永逸解决 `context deadline exceeded`）**：
+  ```bash
+  python ssh-tunnel/proxy_keeper.py --hosts <别名1> <别名2> --local-port 7897 --remote-port 17897 --install-startup
+  ```
+  自动注册 Windows 开机静默自启，断网重连后自动清理远端僵尸端口（纯 `/proc/net/tcp` 无需 `fuser`/`ss`）并重建反代隧道。
 
 ---
 
