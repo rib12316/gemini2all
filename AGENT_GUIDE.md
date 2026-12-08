@@ -31,7 +31,7 @@
 
 ---
 
-## 2. `zcode-orchestrator/`：Antigravity + ZCode (GLM-5.4) 严格 `/glm` 协作插件
+## 2. `zcode-orchestrator/`：Antigravity + ZCode (GLM-5.4) 严格 `/glm` 双引擎 Swarm 协作插件
 
 - **本机全局部署**（Antigravity App & IDE 共用 `~/.gemini/config/plugins/zcode-glm-delegator/`）：
   ```bash
@@ -42,6 +42,11 @@
   python zcode-orchestrator/deploy.py remote --ssh <别名> --live
   ```
   > 若仓库目录下未放 `config.json`，`deploy.py` 会自动回退读取本机已安装的 `~/.gemini/config/plugins/zcode-glm-delegator/config.json`。
+- **GLM Swarm 2.0 双引擎协同命令**：
+  - 引擎 B（类 `/swarm` 共享黑板 + 双 Key 并发 + 可选 `--worktree` + 独立 Reviewer 自愈闭环）：
+    `python zcode_runner.py swarm --cwd <repo> --topology full|research-debate|code-review --workers 3 [--worktree] -p "<目标>"`
+  - 引擎 A（解锁 ZCode 0.17.1 原生动态工作流 `CreateWorkflow` + `Agent`/`SendMessage` + `--target` 目标自检）：
+    `python zcode_runner.py run --cwd <repo> --workflow-mode alwaysOn --native-team --target "<验收目标>" -p "<任务>"`
 
 ---
 

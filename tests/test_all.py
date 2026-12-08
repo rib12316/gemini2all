@@ -786,5 +786,184 @@ class UpgradeRegressionTests(unittest.TestCase):
         self.assertIn("def resolve_config_path", src)
 
 
+class GlmSwarm2Tests(unittest.TestCase):
+    def test_run_parser_supports_native_workflow_and_target(self):
+        parser = zcode_runner.build_parser()
+        args = parser.parse_args(
+            [
+                "run",
+                "-p", "refactor module",
+                "--workflow-mode", "alwaysOn",
+                "--target", "all unit tests pass",
+                "--target-replace",
+                "--native-team",
+            ]
+        )
+        self.assertEqual(args.workflow_mode, "alwaysOn")
+        self.assertEqual(args.target, "all unit tests pass")
+        self.assertTrue(args.target_replace)
+        self.assertTrue(args.native_team)
+
+    def test_run_once_passes_workflow_mode_target_and_devnull_stdin(self):
+        captured = {}
+
+        class FakeProc:
+            returncode = 0
+
+            def communicate(self, timeout=None):
+                return json.dumps({"sessionId": "sess_1", "response": "OK", "usage": {"totalTokens": 10}}), ""
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env", {})
+            captured["stdin"] = kwargs.get("stdin")
+            return FakeProc()
+
+        provs = [{"id": "p1", "apiKey": "dummy-key"}]
+        with mock.patch.object(zcode_runner.subprocess, "Popen", side_effect=fake_popen):
+            rc, out, err, parsed = zcode_runner.run_once(
+                runtime={"cmd": ["node", "zcode.cjs"], "builtin_cfg": None},
+                providers=provs,
+                active_provider=provs[0],
+                prompt="hello",
+                cwd=".",
+                model="GLM-5.4",
+                reasoning="low",
+                mode="plan",
+                attachments=[],
+                resume=None,
+                cont=False,
+                timeout=30,
+                workflow_mode="alwaysOn",
+                target="pass checks",
+                target_replace=True,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["stdin"], zcode_runner.subprocess.DEVNULL)
+        self.assertIn("--workflow-mode", captured["cmd"])
+        self.assertIn("alwaysOn", captured["cmd"])
+        self.assertIn("--target", captured["cmd"])
+        self.assertIn("pass checks", captured["cmd"])
+        self.assertIn("--target-replace", captured["cmd"])
+        self.assertEqual(captured["env"].get("ZCODE_DYNAMIC_WORKFLOW_MODE"), "alwaysOn")
+
+    def test_swarm_board_and_plan_overlap_waves(self):
+        with tempfile.TemporaryDirectory() as td:
+            board = zcode_runner.SwarmBoard(Path(td) / "board.md", goal="Build feature X", topology="full")
+            board.post("Phase 1", "scout-1", "Found module A")
+            board.post("Phase 1", "scout-2", "Found module B")
+            txt = board.read_excerpt()
+            self.assertIn("Build feature X", txt)
+            self.assertIn("@scout-1", txt)
+            self.assertIn("@scout-2", txt)
+
+        raw_plan = (
+            "Here is the plan:\n```json\n"
+            '{"summary":"Split into 3 shards","verify_cmd":"pytest","shards":['
+            '{"id":"coder-1","title":"A","owned_files":["src/a.py"],"instructions":"edit a"},'
+            '{"id":"coder-2","title":"B","owned_files":["src/b.py"],"instructions":"edit b"},'
+            '{"id":"coder-3","title":"A2","owned_files":["./src\\\\a.py"],"instructions":"polish a"}'
+            "]}\n```"
+        )
+        plan = zcode_runner.parse_architect_plan(raw_plan, fallback_goal="fallback", max_shards=4)
+        self.assertEqual(len(plan["shards"]), 3)
+        self.assertEqual(plan["verify_cmd"], "pytest")
+        overlaps = zcode_runner.detect_shard_file_overlaps(plan["shards"])
+        self.assertEqual(len(overlaps), 1)
+        self.assertEqual(overlaps[0][:2], ("coder-1", "coder-3"))
+        waves = zcode_runner.resolve_non_overlapping_waves(plan["shards"])
+        # coder-1 & coder-2 run in parallel in wave 1; coder-3 runs in wave 2!
+        self.assertEqual(len(waves), 2)
+        self.assertEqual([s["id"] for s in waves[0]], ["coder-1", "coder-2"])
+        self.assertEqual([s["id"] for s in waves[1]], ["coder-3"])
+
+    def test_parse_review_verdict(self):
+        v1 = zcode_runner.parse_review_verdict('```json\n{"verdict":"REQUEST_CHANGES","summary":"bug","blockers":["null check missing"],"target_shards":["coder-2"]}\n```')
+        self.assertFalse(v1["approved"])
+        self.assertEqual(v1["blockers"], ["null check missing"])
+        self.assertEqual(v1["target_shards"], ["coder-2"])
+
+        v2 = zcode_runner.parse_review_verdict('```json\n{"verdict":"APPROVE","summary":"all good","blockers":[]}\n```')
+        self.assertTrue(v2["approved"])
+        self.assertEqual(v2["verdict"], "APPROVE")
+
+    def test_cmd_swarm_full_review_autofix_loop(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg_file = td_path / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "model": "GLM-5.4",
+                        "providers": [
+                            {"id": "p-primary", "apiKey": "k1"},
+                            {"id": "p-backup", "apiKey": "k2"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = td_path / "swarm_out"
+            calls = []
+
+            def fake_run_once(**kwargs):
+                tag = kwargs.get("worker_tag", "")
+                calls.append({"tag": tag, "provider": kwargs["active_provider"]["id"], "resume": kwargs.get("resume")})
+                if "architect" in tag:
+                    resp = '```json\n{"summary":"two files","verify_cmd":"","shards":[{"id":"coder-1","title":"A","owned_files":["a.py"],"instructions":"do a"},{"id":"coder-2","title":"B","owned_files":["b.py"],"instructions":"do b"}]}\n```'
+                elif "reviewer-r1" in tag:
+                    resp = '```json\n{"verdict":"REQUEST_CHANGES","summary":"fix edge case","blockers":["handle empty"],"target_shards":["coder-1"]}\n```'
+                elif "reviewer-r2" in tag:
+                    resp = '```json\n{"verdict":"APPROVE","summary":"clean now","blockers":[]}\n```'
+                else:
+                    resp = f"Done by {tag}"
+                return (
+                    0,
+                    json.dumps({"sessionId": f"sess_{len(calls)}", "response": resp, "usage": {"modelRequestCount": 1, "totalTokens": 100}}),
+                    "",
+                    {"sessionId": f"sess_{len(calls)}", "response": resp, "usage": {"modelRequestCount": 1, "totalTokens": 100}},
+                )
+
+            parser = zcode_runner.build_parser()
+            args = parser.parse_args(
+                [
+                    "--config", str(cfg_file),
+                    "swarm",
+                    "--cwd", str(td_path),
+                    "--topology", "full",
+                    "--workers", "2",
+                    "--max-review-rounds", "2",
+                    "--out-dir", str(out_dir),
+                    "--no-progress",
+                    "--json",
+                    "-p", "Add feature A and B",
+                ]
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch.object(zcode_runner, "find_zcode_runtime", return_value={"kind": "node-cjs", "cmd": ["node", "zcode.cjs"], "builtin_cfg": None}),
+                mock.patch.object(zcode_runner, "run_once", side_effect=fake_run_once),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = zcode_runner.cmd_swarm(args)
+
+            self.assertEqual(rc, 0)
+            summary = json.loads(buf.getvalue())
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["verdict"]["verdict"], "APPROVE")
+            # 2 scouts + 1 architect + 2 coders + 1 reviewer-r1 + 1 fixer-r1 + 1 reviewer-r2 = 8 agent runs
+            self.assertEqual(summary["agent_runs"], 8)
+            # Verify dual-key balancing was used across both providers!
+            self.assertIn("p-primary", summary["provider_breakdown"])
+            self.assertIn("p-backup", summary["provider_breakdown"])
+            # Verify fixer-r1 resumed coder-1's sessionId!
+            coder1_idx = next(i for i, c in enumerate(calls) if c["tag"] == "swarm:coder-1")
+            fixer_call = next(c for c in calls if c["tag"] == "swarm:fixer-r1")
+            self.assertEqual(fixer_call["resume"], f"sess_{coder1_idx + 1}")
+            self.assertTrue((out_dir / "board.md").is_file())
+            self.assertTrue((out_dir / "final_report.md").is_file())
+            self.assertTrue((out_dir / "summary.json").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

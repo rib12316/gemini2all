@@ -51,6 +51,59 @@ description: >-
 
 ---
 
+## 双引擎 GLM Swarm 2.0 调度矩阵（最大化压榨 GLM-5.4 并行协作，为 Gemini 省下 90%+ Token）
+
+在 `/glm` 模式下，优先用**高自治协同模式**让 GLM-5.4 内部消化调研、辩论、并行开发、交叉 Code Review 与自愈跑测，Antigravity (Gemini) 只做头尾对齐与最终把关：
+
+### 1. 引擎 B（推荐首选）：`swarm` 类 `/swarm` 多 Key 协同蜂群（共享黑板 + 交叉辩论 + Worktree 隔离 + 互相 Review 闭环）
+- **深度调研 + 同行辩论（只读，不改代码）**：
+  ```bash
+  python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py swarm \
+    --cwd "<工作区绝对路径>" \
+    --topology research-debate \
+    --workers 3 \
+    -p "<调研问题与背景>" \
+    --json
+  ```
+  自动执行：① 3 个 GLM-5.4 Scout 跨主备双 Key 并行调研并写入共享黑板 `board.md` → ② 各 Scout 读完完整黑板后通过 `--resume`（复用 KV 缓存）并行交叉质疑与辩论 → ③ Architect 输出 ≤1000 字共识决策简报给 Gemini。
+- **端到端大功能开发（全自动调研 → 拆片 → 并行编码 → 独立 Reviewer 打回自愈）**：
+  ```bash
+  python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py swarm \
+    --cwd "<工作区绝对路径>" \
+    --topology full \
+    --workers 3 \
+    --worktree \
+    --verify-cmd "<测试命令>" \
+    --max-review-rounds 2 \
+    --prompt-file "<需求规格文件>" \
+    --json
+  ```
+  > 若需求已对齐无需再调研，改传 `--topology code-review` 直接进入 Architect 拆片 + 并行编码 + 独立 GLM Reviewer 审查与 `--resume` 自动修复闭环。
+  > 非干净 Git 仓库会自动安全回退为无冲突文件分波并行，不会破坏未提交更改。
+
+### 2. 引擎 A：解锁 ZCode 原生动态工作流与目标自检闭环（`run --workflow-mode alwaysOn`）
+适合单模块复杂重构或需要 ZCode 内部自主编排多阶段子代理的任务：
+```bash
+python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py run \
+  --cwd "<工作区绝对路径>" \
+  --prompt-file "<任务规格文件>" \
+  --workflow-mode alwaysOn \
+  --native-team \
+  --target "<必须满足的验收目标>" \
+  --mode yolo \
+  --reasoning low \
+  --json
+```
+- `--workflow-mode alwaysOn`：解锁 ZCode 0.17.1 内置的 `CreateWorkflow` 动态工作流引擎（默认关闭！支持多阶段与并行子代理）；
+- `--native-team`：引导 GLM-5.4 主动在 ZCode 内并发调用 `Agent(run_in_background=true)` 与 `SendMessage` 队友协作；
+- `--target`：开启 ZCode 原生 `goal_verification` 自动目标核验循环。
+
+### 3. 轻量精准派发：`fanout` / 普通 `run`
+- 只需自定义 2–4 个固定调研问题时，用 `fanout --mode plan --reasoning low --task "维度A::..." --task "维度B::..."`；
+- 极简单步修改或定向修复某次会话时，用 `run --resume <sessionId>`。
+
+---
+
 ## 极致省 Gemini 额度的 4 阶段协作流程
 
 ### 阶段 1：并行多子 Agent 代码调研（外包给 GLM-5.4，严禁 Gemini 大量吞源码！）

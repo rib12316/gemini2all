@@ -634,6 +634,17 @@ class LiveProgressWatcher:
         self.poll_once()
 
 
+NATIVE_TEAM_PREAMBLE = (
+    "[ZCode Native Multi-Agent Collaboration Mode]\n"
+    "You have ZCode's native parallel subagents (`Agent` with `run_in_background: true`, "
+    "`subagent_type: \"Explore\"` or `\"general-purpose\"`), teammate messaging (`SendMessage` / "
+    "`RespondToCoordinator`), and dynamic workflows (`CreateWorkflow` when enabled).\n"
+    "- When exploring multiple modules or performing independent subtasks, spawn parallel subagents "
+    "instead of reading everything serially in one thread.\n"
+    "- Synthesize subagent outputs, verify changes with tests/checks, and return a concise final brief.\n\n"
+)
+
+
 def run_once(
     runtime: dict,
     providers: list[dict],
@@ -654,6 +665,9 @@ def run_once(
     claimed_files: set[str] | None = None,
     claim_lock: threading.Lock | None = None,
     emit_lock: threading.Lock | None = None,
+    workflow_mode: str | None = None,
+    target: str | None = None,
+    target_replace: bool = False,
 ) -> tuple[int, str, str, dict | None]:
     cfg_payload = build_personal_provider_config(
         providers=providers,
@@ -672,6 +686,8 @@ def run_once(
 
         env = os.environ.copy()
         env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"] = tmp_path
+        if workflow_mode:
+            env["ZCODE_DYNAMIC_WORKFLOW_MODE"] = workflow_mode
         if runtime.get("builtin_cfg"):
             env["ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE"] = str(runtime["builtin_cfg"])
             env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] = str(runtime["builtin_cfg"])
@@ -686,6 +702,12 @@ def run_once(
             "--json",
             "--no-color",
         ]
+        if workflow_mode:
+            cmd += ["--workflow-mode", workflow_mode]
+        if target:
+            cmd += ["--target", target]
+        if target_replace:
+            cmd += ["--target-replace"]
         if resume:
             cmd += ["--resume", resume]
         elif cont:
@@ -710,6 +732,7 @@ def run_once(
 
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -859,6 +882,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not prompt:
         raise SystemExit("错误: 任务指令不能为空。")
 
+    workflow_mode = getattr(args, "workflow_mode", None) or cfg.get("workflow_mode")
+    target = getattr(args, "target", None)
+    target_replace = bool(getattr(args, "target_replace", False))
+    native_team = bool(getattr(args, "native_team", False))
+    if native_team and not args.ssh:
+        prompt = NATIVE_TEAM_PREAMBLE + prompt
+
     # Optional explicit remote dispatch over SSH when invoked locally with --ssh
     if args.ssh:
         remote_cmd = [
@@ -878,6 +908,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             "--timeout",
             str(args.timeout or cfg.get("timeout_seconds", 600)),
         ]
+        if workflow_mode:
+            remote_cmd += ["--workflow-mode", workflow_mode]
+        if target:
+            remote_cmd += ["--target", target]
+        if target_replace:
+            remote_cmd += ["--target-replace"]
+        if native_team:
+            remote_cmd += ["--native-team"]
         if args.resume:
             remote_cmd += ["--resume", args.resume]
         elif args.cont:
@@ -933,6 +971,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                 show_progress=not args.no_progress,
                 progress_file=args.progress_file,
                 heartbeat_sec=args.heartbeat,
+                workflow_mode=workflow_mode,
+                target=target,
+                target_replace=target_replace,
             )
         except subprocess.TimeoutExpired:
             rc, stdout, stderr, parsed = 124, "", f"Execution timed out after {timeout}s", None
@@ -962,6 +1003,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         "model": model,
         "reasoning_level": reasoning,
         "mode": mode,
+        "workflow_mode": workflow_mode,
+        "target": target,
         "sessionId": (last_parsed or {}).get("sessionId"),
         "response": (last_parsed or {}).get("response") if last_parsed else last_stdout,
         "usage": (last_parsed or {}).get("usage"),
@@ -1396,6 +1439,1023 @@ def cmd_fanout(args: argparse.Namespace) -> int:
     return 0 if failed == 0 else 1
 
 
+DEFAULT_SCOUT_LENSES = [
+    (
+        "scout-arch",
+        "Architecture & Data Flow",
+        "Map the relevant modules, entry points, interfaces, and call chains. Cite exact file paths and line numbers.",
+    ),
+    (
+        "scout-risks",
+        "Edge Cases, Constraints & Security",
+        "Identify invariants, error paths, concurrency/IO edge cases, backwards-compatibility constraints, and potential pitfalls.",
+    ),
+    (
+        "scout-tests",
+        "Tests, Build & Verification Baseline",
+        "Inspect existing test suites, fixtures, build/lint commands, and propose exact verification commands to validate changes.",
+    ),
+    (
+        "scout-deps",
+        "Config, Integration & Callers",
+        "Check configuration files, CLI arguments, external callers, and cross-module contracts affected by this goal.",
+    ),
+]
+
+
+class SwarmBoard:
+    """Thread-safe shared blackboard (like /swarm's message board) persisted to board.md."""
+
+    def __init__(self, board_path: Path, goal: str, topology: str) -> None:
+        self.path = board_path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self.entries: list[dict] = []
+        header = (
+            f"# GLM-5.4 Swarm Shared Blackboard\n\n"
+            f"- **Topology**: `{topology}`\n"
+            f"- **Started**: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            f"## Goal\n\n{goal.strip()}\n\n---\n"
+        )
+        self.path.write_text(header, encoding="utf-8")
+
+    def post(self, phase: str, author: str, body: str, meta: dict | None = None) -> None:
+        ts = time.strftime("%H:%M:%S")
+        meta_parts = [f"{k}={v}" for k, v in (meta or {}).items() if v is not None and v != ""]
+        meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+        entry_md = f"\n### [{ts}] {phase} | @{author}{meta_str}\n\n{body.strip() or '(empty)'}\n\n---\n"
+        with self._lock:
+            self.entries.append({"ts": ts, "phase": phase, "author": author, "meta": meta or {}, "body": body})
+            with open(self.path, "a", encoding="utf-8") as fh:
+                fh.write(entry_md)
+
+    def read_excerpt(self, max_chars: int = 24000) -> str:
+        with self._lock:
+            text = self.path.read_text(encoding="utf-8", errors="replace")
+        if len(text) <= max_chars:
+            return text
+        head_budget = min(3000, max_chars // 4)
+        tail_budget = max_chars - head_budget - 80
+        return text[:head_budget] + "\n\n... [middle board entries truncated for brevity] ...\n\n" + text[-tail_budget:]
+
+
+def extract_json_block(text: str) -> dict | None:
+    """Extract the first valid JSON object from fenced ```json blocks or raw text."""
+    if not text:
+        return None
+    for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE):
+        try:
+            obj = json.loads(m.group(1))
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    # Fallback: scan balanced brace candidates from outermost `{` ... `}`
+    starts = [i for i, ch in enumerate(text) if ch == "{"]
+    for st in starts:
+        depth = 0
+        in_str = False
+        esc = False
+        for end in range(st, len(text)):
+            ch = text[end]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            obj = json.loads(text[st : end + 1])
+                            if isinstance(obj, dict):
+                                return obj
+                        except ValueError:
+                            pass
+                        break
+    return None
+
+
+def _norm_rel_path(p: str) -> str:
+    return p.strip().replace("\\", "/").lstrip("./").lower()
+
+
+def parse_architect_plan(text: str, fallback_goal: str, max_shards: int = 4) -> dict:
+    """Parse Architect JSON sharding output; fall back cleanly to 1 shard on malformed text."""
+    obj = extract_json_block(text)
+    if not obj or not isinstance(obj.get("shards"), list) or not obj["shards"]:
+        return {
+            "summary": (text or "").strip()[:1000] or "Single-shard execution fallback",
+            "verify_cmd": "",
+            "shards": [
+                {
+                    "id": "coder-1",
+                    "title": "Primary Implementation",
+                    "owned_files": [],
+                    "instructions": fallback_goal.strip(),
+                }
+            ],
+        }
+
+    shards: list[dict] = []
+    for idx, raw in enumerate(obj["shards"][: max(1, max_shards)], 1):
+        if not isinstance(raw, dict):
+            continue
+        instr = str(raw.get("instructions") or raw.get("prompt") or "").strip()
+        if not instr:
+            continue
+        owned = raw.get("owned_files") or raw.get("files") or []
+        if isinstance(owned, str):
+            owned = [owned]
+        shards.append(
+            {
+                "id": _safe_filename(str(raw.get("id") or f"coder-{idx}")),
+                "title": str(raw.get("title") or f"Shard {idx}").strip(),
+                "owned_files": [str(f).strip() for f in owned if str(f).strip()],
+                "instructions": instr,
+            }
+        )
+    if not shards:
+        shards = [
+            {
+                "id": "coder-1",
+                "title": "Primary Implementation",
+                "owned_files": [],
+                "instructions": fallback_goal.strip(),
+            }
+        ]
+    return {
+        "summary": str(obj.get("summary") or "").strip(),
+        "verify_cmd": str(obj.get("verify_cmd") or "").strip(),
+        "shards": shards,
+    }
+
+
+def detect_shard_file_overlaps(shards: list[dict]) -> list[tuple[str, str, list[str]]]:
+    """Return pairs of shards claiming overlapping owned_files (empty owned_files is treated as wildcard)."""
+    overlaps: list[tuple[str, str, list[str]]] = []
+    normed = [{_norm_rel_path(f) for f in (s.get("owned_files") or [])} for s in shards]
+    for i in range(len(shards)):
+        for j in range(i + 1, len(shards)):
+            if not normed[i] or not normed[j]:
+                overlaps.append((shards[i]["id"], shards[j]["id"], ["*"]))
+            else:
+                common = sorted(normed[i] & normed[j])
+                if common:
+                    overlaps.append((shards[i]["id"], shards[j]["id"], common))
+    return overlaps
+
+
+def resolve_non_overlapping_waves(shards: list[dict]) -> list[list[dict]]:
+    """Group shards into parallel-safe waves where no two shards in the same wave overlap files."""
+    waves: list[list[dict]] = []
+    for shard in shards:
+        s_files = {_norm_rel_path(f) for f in (shard.get("owned_files") or [])}
+        placed = False
+        for wave in waves:
+            conflict = False
+            for existing in wave:
+                e_files = {_norm_rel_path(f) for f in (existing.get("owned_files") or [])}
+                if not s_files or not e_files or (s_files & e_files):
+                    conflict = True
+                    break
+            if not conflict:
+                wave.append(shard)
+                placed = True
+                break
+        if not placed:
+            waves.append([shard])
+    return waves
+
+
+def parse_review_verdict(text: str) -> dict:
+    """Parse Reviewer verdict (JSON or VERDICT: APPROVE / REQUEST_CHANGES)."""
+    obj = extract_json_block(text)
+    if obj and ("verdict" in obj or "approved" in obj):
+        verdict = str(obj.get("verdict") or ("APPROVE" if obj.get("approved") else "REQUEST_CHANGES")).upper().strip()
+        approved = verdict == "APPROVE" or (bool(obj.get("approved")) and verdict != "REQUEST_CHANGES")
+        blockers = obj.get("blockers") or []
+        if isinstance(blockers, str):
+            blockers = [blockers] if blockers.strip() else []
+        target_shards = obj.get("target_shards") or []
+        if isinstance(target_shards, str):
+            target_shards = [target_shards] if target_shards.strip() else []
+        return {
+            "approved": approved and not blockers,
+            "verdict": "APPROVE" if (approved and not blockers) else "REQUEST_CHANGES",
+            "blockers": [str(b).strip() for b in blockers if str(b).strip()],
+            "target_shards": [str(s).strip() for s in target_shards if str(s).strip()],
+            "summary": str(obj.get("summary") or (text or "")[:600]).strip(),
+        }
+
+    upper = (text or "").upper()
+    if "VERDICT: APPROVE" in upper or "VERDICT:APPROVED" in upper:
+        return {"approved": True, "verdict": "APPROVE", "blockers": [], "target_shards": [], "summary": (text or "").strip()}
+    if "VERDICT: REQUEST_CHANGES" in upper or "BLOCKER" in upper:
+        return {
+            "approved": False,
+            "verdict": "REQUEST_CHANGES",
+            "blockers": [(text or "").strip()[:1200]],
+            "target_shards": [],
+            "summary": (text or "").strip(),
+        }
+    return {"approved": True, "verdict": "APPROVE", "blockers": [], "target_shards": [], "summary": (text or "").strip()}
+
+
+def _git_run(cwd: str, *git_args: str, timeout: int = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", cwd, *git_args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def _is_git_repo(cwd: str) -> bool:
+    try:
+        return _git_run(cwd, "rev-parse", "--is-inside-work-tree", timeout=8).returncode == 0
+    except Exception:
+        return False
+
+
+def _git_is_clean(cwd: str) -> bool:
+    try:
+        r = _git_run(cwd, "status", "--porcelain", timeout=8)
+        return r.returncode == 0 and not r.stdout.strip()
+    except Exception:
+        return False
+
+
+def _git_diff_snapshot(cwd: str, max_chars: int = 16000) -> tuple[str, str]:
+    """Return (diff_stat, diff_body) for review & reporting."""
+    if not _is_git_repo(cwd):
+        return "(not a git repository)", ""
+    stat = _git_run(cwd, "diff", "--stat").stdout.strip()
+    untracked = _git_run(cwd, "ls-files", "--others", "--exclude-standard").stdout.strip()
+    if untracked:
+        stat = (stat + "\nUntracked files:\n" + untracked).strip()
+    body = _git_run(cwd, "diff").stdout
+    if len(body) > max_chars:
+        body = body[:max_chars] + f"\n... [diff truncated at {max_chars} chars]"
+    return stat or "(no tracked diff)", body
+
+
+def _run_verify_cmd(cwd: str, verify_cmd: str, timeout: int = 180) -> dict:
+    if not verify_cmd.strip():
+        return {"ran": False, "ok": True, "rc": 0, "output": ""}
+    t0 = time.time()
+    try:
+        r = subprocess.run(
+            verify_cmd,
+            cwd=cwd,
+            shell=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        combined = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+        if len(combined) > 6000:
+            combined = combined[-6000:]
+        return {"ran": True, "ok": r.returncode == 0, "rc": r.returncode, "elapsed_sec": round(time.time() - t0, 2), "output": combined}
+    except subprocess.TimeoutExpired:
+        return {"ran": True, "ok": False, "rc": 124, "elapsed_sec": timeout, "output": f"Verify command timed out after {timeout}s"}
+
+
+def _swarm_call_agent(
+    *,
+    role: str,
+    worker_index: int,
+    prompt: str,
+    cwd: str,
+    mode: str,
+    model: str,
+    reasoning: str,
+    timeout: int,
+    runtime: dict,
+    providers: list[dict],
+    failover_keywords: list[str],
+    balance_keys: bool,
+    show_progress: bool,
+    progress_file: str | None,
+    heartbeat: int,
+    claimed_files: set[str],
+    claim_lock: threading.Lock,
+    emit_lock: threading.Lock,
+    resume: str | None = None,
+    attachments: list[str] | None = None,
+    workflow_mode: str | None = None,
+    target: str | None = None,
+) -> dict:
+    worker_providers = rotate_providers(providers, worker_index, balance_keys=balance_keys)
+    worker_tag = f"swarm:{role[:18]}"
+    attempts = []
+    last_rc = 1
+    last_parsed = None
+    last_stdout = ""
+    last_stderr = ""
+    used_provider = worker_providers[0]["id"]
+    wt0 = time.time()
+
+    for p_idx, prov in enumerate(worker_providers):
+        used_provider = prov["id"]
+        pt0 = time.time()
+        try:
+            rc, stdout, stderr, parsed = run_once(
+                runtime=runtime,
+                providers=providers,
+                active_provider=prov,
+                prompt=prompt,
+                cwd=cwd,
+                model=model,
+                reasoning=reasoning,
+                mode=mode,
+                attachments=attachments or [],
+                resume=resume,
+                cont=False,
+                timeout=timeout,
+                show_progress=show_progress,
+                progress_file=progress_file,
+                heartbeat_sec=heartbeat,
+                worker_tag=worker_tag,
+                claimed_files=claimed_files,
+                claim_lock=claim_lock,
+                emit_lock=emit_lock,
+                workflow_mode=workflow_mode,
+                target=target,
+            )
+        except subprocess.TimeoutExpired:
+            rc, stdout, stderr, parsed = 124, "", f"Execution timed out after {timeout}s", None
+
+        last_rc, last_stdout, last_stderr, last_parsed = rc, stdout, stderr, parsed
+        attempts.append({"provider": used_provider, "rc": rc, "elapsed_sec": round(time.time() - pt0, 2)})
+        if rc == 0 and parsed is not None:
+            break
+        if p_idx + 1 < len(worker_providers) and should_failover(rc, stdout, stderr, failover_keywords):
+            with emit_lock:
+                print(
+                    f"[failover/{worker_tag}] {used_provider} 失败 (rc={rc})，自动切换 -> {worker_providers[p_idx + 1]['id']}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            continue
+        break
+
+    elapsed = round(time.time() - wt0, 2)
+    u = (last_parsed or {}).get("usage") or {}
+    if show_progress:
+        status_str = "OK" if last_rc == 0 else f"FAIL(rc={last_rc})"
+        with emit_lock:
+            print(
+                f"[swarm/{role}] 完成 [{status_str}] ({elapsed}s, provider={used_provider}, "
+                f"reqs={u.get('modelRequestCount', 0)}, tok={format_tokens(int(u.get('totalTokens', 0) or 0))})",
+                file=sys.stderr,
+                flush=True,
+            )
+    return {
+        "role": role,
+        "ok": last_rc == 0,
+        "provider": used_provider,
+        "model": model,
+        "mode": mode,
+        "reasoning_level": reasoning,
+        "cwd": cwd,
+        "sessionId": (last_parsed or {}).get("sessionId"),
+        "response": (last_parsed or {}).get("response") if last_parsed else last_stdout,
+        "usage": (last_parsed or {}).get("usage"),
+        "elapsed_sec": elapsed,
+        "attempts": attempts,
+        "stderr": last_stderr if last_rc != 0 else "",
+    }
+
+
+def cmd_swarm(args: argparse.Namespace) -> int:
+    cfg_path = find_config_path(args.config)
+    cfg = load_config(cfg_path)
+    runtime = find_zcode_runtime()
+    providers = cfg.get("providers", [])
+    if not providers:
+        raise RuntimeError("config.json 中未配置任何 providers。")
+
+    if args.prompt_file:
+        goal = Path(args.prompt_file).expanduser().read_text(encoding="utf-8").strip()
+    elif args.prompt:
+        goal = args.prompt.strip()
+    elif not sys.stdin.isatty():
+        goal = sys.stdin.read().strip()
+    else:
+        raise SystemExit("错误: swarm 必须通过 -p/--prompt、--prompt-file 或 stdin 提供目标指令。")
+    if not goal:
+        raise SystemExit("错误: swarm 目标指令不能为空。")
+
+    cwd = str(Path(args.cwd).expanduser().resolve())
+    topology = args.topology
+    num_workers = max(1, min(int(args.workers), 4))
+    model = args.model or cfg.get("model", "GLM-5.4")
+    scout_reasoning = args.scout_reasoning or "low"
+    coder_reasoning = args.reasoning or cfg.get("reasoning_level", "low")
+    timeout = int(args.timeout or cfg.get("timeout_seconds", 600))
+    failover_keywords = cfg.get("failover_error_keywords", [])
+    balance_keys = not args.no_balance_keys
+    workflow_mode = args.workflow_mode or None
+    max_review_rounds = max(0, int(args.max_review_rounds))
+    show_progress = not args.no_progress
+
+    run_id = time.strftime("%Y%m%d-%H%M%S")
+    if args.out_dir:
+        out_dir = Path(args.out_dir).expanduser().resolve()
+    else:
+        out_dir = Path(tempfile.gettempdir()) / "glm-swarm" / f"swarm-{run_id}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    board = SwarmBoard(out_dir / "board.md", goal=goal, topology=topology)
+    claimed_files: set[str] = set()
+    claim_lock = threading.Lock()
+    emit_lock = threading.Lock()
+    all_runs: list[dict] = []
+    t_all = time.time()
+    next_worker_idx = 0
+
+    def alloc_idx() -> int:
+        nonlocal next_worker_idx
+        i = next_worker_idx
+        next_worker_idx += 1
+        return i
+
+    def banner(msg: str) -> None:
+        if show_progress:
+            with emit_lock:
+                print(msg, file=sys.stderr, flush=True)
+
+    banner(
+        f"[swarm] 启动 GLM-5.4 协同蜂群 (topology={topology}, workers={num_workers}, "
+        f"worktree={'ON' if args.worktree else 'OFF'}, workflow={workflow_mode or 'disabled'}, "
+        f"双Key={'ON' if balance_keys else 'OFF'}, board={board.path})"
+    )
+
+    # ------------------------------------------------------------------
+    # PHASE 1: Parallel Scouts (for `full` and `research-debate`)
+    # ------------------------------------------------------------------
+    scout_results: list[dict] = []
+    if topology in ("full", "research-debate"):
+        lenses = DEFAULT_SCOUT_LENSES[:num_workers]
+        banner(f"[swarm/Phase 1] 启动 {len(lenses)} 个并行只读 Scout 调研并写入共享黑板...")
+
+        def run_scout(lens_tuple: tuple[str, str, str], idx: int) -> dict:
+            sid_name, title, focus = lens_tuple
+            p = (
+                f"You are @{sid_name} ({title}) in a collaborative GLM-5.4 Swarm.\n"
+                f"Goal:\n{goal}\n\n"
+                f"Your exclusive investigation lens: {focus}\n"
+                "Rules:\n"
+                "- READ-ONLY exploration. Do NOT edit files.\n"
+                "- Cite exact file paths, symbol names, and line numbers.\n"
+                "- Keep your post concise (<= 700 words) and structured so peer teammates can critique and build on it.\n"
+            )
+            res = _swarm_call_agent(
+                role=sid_name,
+                worker_index=idx,
+                prompt=p,
+                cwd=cwd,
+                mode="plan",
+                model=model,
+                reasoning=scout_reasoning,
+                timeout=timeout,
+                runtime=runtime,
+                providers=providers,
+                failover_keywords=failover_keywords,
+                balance_keys=balance_keys,
+                show_progress=show_progress,
+                progress_file=args.progress_file,
+                heartbeat=args.heartbeat,
+                claimed_files=claimed_files,
+                claim_lock=claim_lock,
+                emit_lock=emit_lock,
+                attachments=args.attach or [],
+            )
+            board.post(
+                "Phase 1: Parallel Scout",
+                sid_name,
+                res.get("response") or res.get("stderr") or "(no response)",
+                meta={"provider": res.get("provider"), "elapsed": f"{res.get('elapsed_sec')}s", "session": res.get("sessionId")},
+            )
+            return res
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(lenses)) as pool:
+            futs = [pool.submit(run_scout, lens, alloc_idx()) for lens in lenses]
+            for f in futs:
+                res = f.result()
+                scout_results.append(res)
+                all_runs.append(res)
+
+    # ------------------------------------------------------------------
+    # PHASE 1B (for `research-debate`): Peer Cross-Critique Round via --resume!
+    # ------------------------------------------------------------------
+    if topology == "research-debate":
+        resumable = [r for r in scout_results if r.get("ok") and r.get("sessionId")]
+        if len(resumable) >= 2:
+            banner(f"[swarm/Phase 2] 启动 {len(resumable)} 个 Scout 同行交叉辩论与质疑 (基于共享黑板 + KV缓存续接)...")
+            snapshot = board.read_excerpt(max_chars=22000)
+
+            def run_critique(prev: dict, idx: int) -> dict:
+                role_name = f"{prev['role']}-critique"
+                p = (
+                    f"Peer Debate Round: Below is the full shared blackboard from ALL scouts.\n"
+                    f"Read your teammates' posts critically:\n"
+                    f"1. Point out any contradictions, blind spots, or risks they missed.\n"
+                    f"2. Note where you agree and refine your recommendation.\n"
+                    f"Keep your critique <= 400 words.\n\n"
+                    f"=== SHARED BLACKBOARD ===\n{snapshot}"
+                )
+                res = _swarm_call_agent(
+                    role=role_name,
+                    worker_index=idx,
+                    prompt=p,
+                    cwd=cwd,
+                    mode="plan",
+                    model=model,
+                    reasoning=scout_reasoning,
+                    timeout=timeout,
+                    runtime=runtime,
+                    providers=providers,
+                    failover_keywords=failover_keywords,
+                    balance_keys=balance_keys,
+                    show_progress=show_progress,
+                    progress_file=args.progress_file,
+                    heartbeat=args.heartbeat,
+                    claimed_files=claimed_files,
+                    claim_lock=claim_lock,
+                    emit_lock=emit_lock,
+                    resume=prev["sessionId"],
+                )
+                board.post(
+                    "Phase 2: Peer Debate",
+                    role_name,
+                    res.get("response") or res.get("stderr") or "(no response)",
+                    meta={"provider": res.get("provider"), "elapsed": f"{res.get('elapsed_sec')}s"},
+                )
+                return res
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(resumable)) as pool:
+                for f in [pool.submit(run_critique, r, alloc_idx()) for r in resumable]:
+                    all_runs.append(f.result())
+
+        banner("[swarm/Phase 3] Architect 综合黑板与辩论结果，生成极简决策简报...")
+        synth_prompt = (
+            "You are @architect synthesizing a multi-agent GLM-5.4 Swarm debate.\n"
+            "Produce a concise, actionable executive brief (<= 1000 words) containing:\n"
+            "1. Consensus Architecture & Key File Locations\n"
+            "2. Resolved Disagreements / Risks & Trade-offs\n"
+            "3. Concrete Implementation Plan & Verification Commands\n\n"
+            f"=== SHARED BLACKBOARD ===\n{board.read_excerpt(max_chars=26000)}"
+        )
+        synth = _swarm_call_agent(
+            role="architect-synthesis",
+            worker_index=alloc_idx(),
+            prompt=synth_prompt,
+            cwd=cwd,
+            mode="plan",
+            model=model,
+            reasoning=coder_reasoning,
+            timeout=timeout,
+            runtime=runtime,
+            providers=providers,
+            failover_keywords=failover_keywords,
+            balance_keys=balance_keys,
+            show_progress=show_progress,
+            progress_file=args.progress_file,
+            heartbeat=args.heartbeat,
+            claimed_files=claimed_files,
+            claim_lock=claim_lock,
+            emit_lock=emit_lock,
+        )
+        all_runs.append(synth)
+        board.post("Phase 3: Consensus Brief", "architect", synth.get("response") or "")
+        final_text = synth.get("response") or ""
+        return _finish_swarm(
+            args=args,
+            out_dir=out_dir,
+            board=board,
+            topology=topology,
+            cwd=cwd,
+            all_runs=all_runs,
+            started_at=t_all,
+            verdict={"approved": synth.get("ok", False), "verdict": "CONSENSUS", "summary": final_text},
+            verify_res={"ran": False, "ok": True, "rc": 0, "output": ""},
+            diff_stat="(read-only research-debate)",
+            final_text=final_text,
+        )
+
+    # ------------------------------------------------------------------
+    # PHASE 2 (for `full` and `code-review`): Architect Shard Planning
+    # ------------------------------------------------------------------
+    banner("[swarm/Phase 2] Architect 读取黑板并拆解互不冲突的并行开发分片...")
+    arch_prompt = (
+        f"You are @architect coordinating up to {num_workers} parallel GLM-5.4 Coders.\n"
+        f"Goal:\n{goal}\n\n"
+        "Inspect the shared blackboard (and repo structure if needed), then output a STRICT JSON block in ```json ... ```:\n"
+        "```json\n"
+        "{\n"
+        '  "summary": "Brief architectural plan (<= 200 words)",\n'
+        '  "verify_cmd": "Shell command to run unit tests/checks (or empty string)",\n'
+        '  "shards": [\n'
+        "    {\n"
+        '      "id": "coder-1",\n'
+        '      "title": "Short shard title",\n'
+        '      "owned_files": ["relative/path/file1.py"],\n'
+        '      "instructions": "Exact implementation instructions, interfaces, edge cases, and self-checks"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "```\n"
+        f"CRITICAL RULES:\n"
+        f"- Emit 1 to {num_workers} shards. Only split into multiple shards when files can be strictly disjoint.\n"
+        f"- Every file path in `owned_files` MUST belong to AT MOST ONE shard (zero overlap).\n"
+        f"- Do NOT edit files yourself; output the plan JSON only.\n\n"
+        f"=== SHARED BLACKBOARD ===\n{board.read_excerpt(max_chars=22000)}"
+    )
+    arch_res = _swarm_call_agent(
+        role="architect",
+        worker_index=alloc_idx(),
+        prompt=arch_prompt,
+        cwd=cwd,
+        mode="plan",
+        model=model,
+        reasoning=coder_reasoning,
+        timeout=timeout,
+        runtime=runtime,
+        providers=providers,
+        failover_keywords=failover_keywords,
+        balance_keys=balance_keys,
+        show_progress=show_progress,
+        progress_file=args.progress_file,
+        heartbeat=args.heartbeat,
+        claimed_files=claimed_files,
+        claim_lock=claim_lock,
+        emit_lock=emit_lock,
+        attachments=args.attach or [],
+    )
+    all_runs.append(arch_res)
+    plan = parse_architect_plan(arch_res.get("response") or "", fallback_goal=goal, max_shards=num_workers)
+    shards = plan["shards"]
+    verify_cmd = (args.verify_cmd or "").strip() or plan.get("verify_cmd", "").strip()
+    board.post(
+        "Phase 2: Architect Plan",
+        "architect",
+        json.dumps(plan, ensure_ascii=False, indent=2),
+        meta={"shards": len(shards), "verify_cmd": verify_cmd or "none"},
+    )
+
+    # ------------------------------------------------------------------
+    # PHASE 3: Parallel Coders (Optional Git Worktree Isolation OR Disjoint Waves)
+    # ------------------------------------------------------------------
+    use_worktree = bool(args.worktree) and len(shards) > 1 and _is_git_repo(cwd) and _git_is_clean(cwd)
+    if args.worktree and len(shards) > 1 and not use_worktree:
+        banner("[swarm/Phase 3] 注意: 当前目录非干净 Git 仓库，自动回退为无冲突分波并行模式（保护未提交更改）。")
+
+    coder_sessions: dict[str, dict] = {}
+    board_ctx = board.read_excerpt(max_chars=16000)
+
+    def build_coder_prompt(shard: dict, in_worktree: bool) -> str:
+        owned_str = ", ".join(shard["owned_files"]) if shard["owned_files"] else "(all files relevant to this shard)"
+        wt_note = (
+            "- You are working in an isolated git worktree branch. Stage and `git commit` your changes before finishing.\n"
+            if in_worktree
+            else "- Strictly modify ONLY your owned files so parallel teammates do not conflict.\n"
+        )
+        return (
+            f"You are @{shard['id']} ({shard['title']}) in a collaborative GLM-5.4 Swarm.\n"
+            f"Overall Goal:\n{goal}\n\n"
+            f"Your Exclusive Owned Files: {owned_str}\n"
+            f"Your Shard Instructions:\n{shard['instructions']}\n\n"
+            f"Rules:\n"
+            f"{wt_note}"
+            f"- Run relevant unit tests/checks after editing and report exact results + changed files.\n\n"
+            f"=== SHARED BLACKBOARD CONTEXT ===\n{board_ctx}"
+        )
+
+    if use_worktree:
+        banner(f"[swarm/Phase 3] 启用 Git Worktree 隔离并行开发 ({len(shards)} 个独立分支)...")
+        wt_root = out_dir / "worktrees"
+        wt_root.mkdir(parents=True, exist_ok=True)
+        created_wts: list[tuple[dict, Path, str]] = []
+        try:
+            for sh in shards:
+                branch = f"glm-swarm/{run_id}/{sh['id']}"
+                wt_dir = wt_root / sh["id"]
+                r_add = _git_run(cwd, "worktree", "add", "-b", branch, str(wt_dir), "HEAD")
+                if r_add.returncode != 0:
+                    raise RuntimeError(f"git worktree add 失败 ({sh['id']}): {r_add.stderr.strip()}")
+                created_wts.append((sh, wt_dir, branch))
+
+            def run_wt_coder(item: tuple[dict, Path, str], idx: int) -> tuple[str, dict]:
+                sh, wt_dir, _ = item
+                res = _swarm_call_agent(
+                    role=sh["id"],
+                    worker_index=idx,
+                    prompt=build_coder_prompt(sh, in_worktree=True),
+                    cwd=str(wt_dir),
+                    mode="yolo",
+                    model=model,
+                    reasoning=coder_reasoning,
+                    timeout=timeout,
+                    runtime=runtime,
+                    providers=providers,
+                    failover_keywords=failover_keywords,
+                    balance_keys=balance_keys,
+                    show_progress=show_progress,
+                    progress_file=args.progress_file,
+                    heartbeat=args.heartbeat,
+                    claimed_files=claimed_files,
+                    claim_lock=claim_lock,
+                    emit_lock=emit_lock,
+                    workflow_mode=workflow_mode,
+                )
+                # Ensure any uncommitted changes inside worktree are committed for clean merge
+                if _git_run(str(wt_dir), "status", "--porcelain").stdout.strip():
+                    _git_run(str(wt_dir), "add", "-A")
+                    _git_run(str(wt_dir), "commit", "-m", f"swarm({sh['id']}): {sh['title']}")
+                board.post(
+                    "Phase 3: Parallel Coder (Worktree)",
+                    sh["id"],
+                    res.get("response") or res.get("stderr") or "",
+                    meta={"provider": res.get("provider"), "elapsed": f"{res.get('elapsed_sec')}s"},
+                )
+                return sh["id"], res
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(created_wts)) as pool:
+                for fut in [pool.submit(run_wt_coder, item, alloc_idx()) for item in created_wts]:
+                    sid_name, res = fut.result()
+                    coder_sessions[sid_name] = res
+                    all_runs.append(res)
+
+            # Merge worktree branches back into main working tree (no-commit squash merge so user sees clean diff)
+            for sh, _, branch in created_wts:
+                m_res = _git_run(cwd, "merge", "--squash", branch)
+                if m_res.returncode != 0:
+                    board.post("Phase 3: Merge Warning", "coordinator", f"Merge conflict on {branch}:\n{m_res.stdout}\n{m_res.stderr}")
+                else:
+                    _git_run(cwd, "reset", "HEAD")
+        finally:
+            for _, wt_dir, branch in created_wts:
+                _git_run(cwd, "worktree", "remove", "--force", str(wt_dir))
+                _git_run(cwd, "branch", "-D", branch)
+    else:
+        waves = resolve_non_overlapping_waves(shards)
+        banner(f"[swarm/Phase 3] 启动分片并行编码 ({len(shards)} 个分片，分 {len(waves)} 波防冲突执行)...")
+        for w_idx, wave in enumerate(waves, 1):
+            def run_wave_coder(sh: dict, idx: int) -> tuple[str, dict]:
+                res = _swarm_call_agent(
+                    role=sh["id"],
+                    worker_index=idx,
+                    prompt=build_coder_prompt(sh, in_worktree=False),
+                    cwd=cwd,
+                    mode="yolo",
+                    model=model,
+                    reasoning=coder_reasoning,
+                    timeout=timeout,
+                    runtime=runtime,
+                    providers=providers,
+                    failover_keywords=failover_keywords,
+                    balance_keys=balance_keys,
+                    show_progress=show_progress,
+                    progress_file=args.progress_file,
+                    heartbeat=args.heartbeat,
+                    claimed_files=claimed_files,
+                    claim_lock=claim_lock,
+                    emit_lock=emit_lock,
+                    workflow_mode=workflow_mode,
+                )
+                board.post(
+                    f"Phase 3: Coder Wave {w_idx}",
+                    sh["id"],
+                    res.get("response") or res.get("stderr") or "",
+                    meta={"provider": res.get("provider"), "elapsed": f"{res.get('elapsed_sec')}s", "session": res.get("sessionId")},
+                )
+                return sh["id"], res
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(wave)) as pool:
+                for fut in [pool.submit(run_wave_coder, sh, alloc_idx()) for sh in wave]:
+                    sid_name, res = fut.result()
+                    coder_sessions[sid_name] = res
+                    all_runs.append(res)
+
+    # ------------------------------------------------------------------
+    # PHASE 4: Verification + Independent GLM Reviewer + Self-Healing Fix Loop
+    # ------------------------------------------------------------------
+    verify_res = _run_verify_cmd(cwd, verify_cmd)
+    diff_stat, diff_body = _git_diff_snapshot(cwd)
+    if verify_res["ran"]:
+        board.post(
+            "Phase 4: Verification",
+            "verifier",
+            f"Command: `{verify_cmd}` -> rc={verify_res['rc']}\n```\n{verify_res['output']}\n```",
+        )
+
+    verdict = {"approved": verify_res["ok"], "verdict": "APPROVE" if verify_res["ok"] else "REQUEST_CHANGES", "blockers": [], "target_shards": [], "summary": ""}
+    for rev_round in range(1, max_review_rounds + 1):
+        banner(f"[swarm/Phase 4] 第 {rev_round}/{max_review_rounds} 轮独立 GLM-5.4 Reviewer 审查 diff 与测试结果...")
+        rev_prompt = (
+            f"You are @reviewer (Round {rev_round}/{max_review_rounds}) performing an independent code review.\n"
+            f"Goal:\n{goal}\n\n"
+            f"Verification Command: {verify_cmd or '(none)'} | Passed: {verify_res['ok']} (rc={verify_res['rc']})\n"
+            f"Verification Output:\n{verify_res['output'][:3000]}\n\n"
+            f"Git Diff Stat:\n{diff_stat}\n\n"
+            f"Git Diff:\n{diff_body}\n\n"
+            "Respond with a STRICT JSON block in ```json ... ```:\n"
+            "```json\n"
+            "{\n"
+            '  "verdict": "APPROVE or REQUEST_CHANGES",\n'
+            '  "summary": "Concise review summary (<= 250 words)",\n'
+            '  "blockers": ["Only real bugs, failing tests, or missing requirements; empty list if APPROVE"],\n'
+            '  "target_shards": ["coder-1"]\n'
+            "}\n"
+            "```\n"
+            "Rules: READ-ONLY review. Do NOT nitpick style; only flag correctness, security, or test failures as blockers."
+        )
+        rev_res = _swarm_call_agent(
+            role=f"reviewer-r{rev_round}",
+            worker_index=alloc_idx(),
+            prompt=rev_prompt,
+            cwd=cwd,
+            mode="plan",
+            model=model,
+            reasoning=scout_reasoning,
+            timeout=timeout,
+            runtime=runtime,
+            providers=providers,
+            failover_keywords=failover_keywords,
+            balance_keys=balance_keys,
+            show_progress=show_progress,
+            progress_file=args.progress_file,
+            heartbeat=args.heartbeat,
+            claimed_files=claimed_files,
+            claim_lock=claim_lock,
+            emit_lock=emit_lock,
+        )
+        all_runs.append(rev_res)
+        verdict = parse_review_verdict(rev_res.get("response") or "")
+        if not verify_res["ok"]:
+            verdict["approved"] = False
+            verdict["verdict"] = "REQUEST_CHANGES"
+            if not verdict["blockers"]:
+                verdict["blockers"] = [f"Verification command `{verify_cmd}` failed (rc={verify_res['rc']}):\n{verify_res['output'][:1200]}"]
+        board.post(
+            f"Phase 4: Review Round {rev_round}",
+            "reviewer",
+            json.dumps(verdict, ensure_ascii=False, indent=2),
+            meta={"verdict": verdict["verdict"], "provider": rev_res.get("provider")},
+        )
+
+        if verdict["approved"] or rev_round >= max_review_rounds:
+            break
+
+        # Dispatch targeted self-healing fix via --resume on the primary responsible coder
+        target_id = (verdict.get("target_shards") or [shards[0]["id"]])[0]
+        prev_coder = coder_sessions.get(target_id) or next(iter(coder_sessions.values()), {})
+        resume_sid = prev_coder.get("sessionId") if not use_worktree else None
+        banner(f"[swarm/Phase 4] Reviewer 提出 {len(verdict['blockers'])} 个 Blocker，打回 @{target_id} 自动修复...")
+        fix_prompt = (
+            f"Reviewer requested changes (Round {rev_round}). Fix ONLY these blockers and re-run verification:\n"
+            + "\n".join(f"- {b}" for b in verdict["blockers"])
+            + (f"\n\nVerification command to pass: `{verify_cmd}`" if verify_cmd else "")
+        )
+        fix_res = _swarm_call_agent(
+            role=f"fixer-r{rev_round}",
+            worker_index=alloc_idx(),
+            prompt=fix_prompt,
+            cwd=cwd,
+            mode="yolo",
+            model=model,
+            reasoning=coder_reasoning,
+            timeout=timeout,
+            runtime=runtime,
+            providers=providers,
+            failover_keywords=failover_keywords,
+            balance_keys=balance_keys,
+            show_progress=show_progress,
+            progress_file=args.progress_file,
+            heartbeat=args.heartbeat,
+            claimed_files=claimed_files,
+            claim_lock=claim_lock,
+            emit_lock=emit_lock,
+            resume=resume_sid,
+        )
+        all_runs.append(fix_res)
+        board.post(f"Phase 4: Auto-Fix Round {rev_round}", f"fixer-{target_id}", fix_res.get("response") or "")
+        verify_res = _run_verify_cmd(cwd, verify_cmd)
+        diff_stat, diff_body = _git_diff_snapshot(cwd)
+
+    final_text = (
+        f"## Swarm Executive Summary\n\n"
+        f"- **Verdict**: `{verdict['verdict']}`\n"
+        f"- **Architect Plan**: {plan.get('summary') or '(see board.md)'}\n"
+        f"- **Reviewer Summary**: {verdict.get('summary') or '(no review)'}\n"
+        + (f"- **Remaining Blockers**: {verdict['blockers']}\n" if verdict.get("blockers") else "")
+        + f"\n### Changed Files (`git diff --stat`)\n```\n{diff_stat}\n```\n"
+        + (f"\n### Verification (`{verify_cmd}` -> rc={verify_res['rc']})\n```\n{verify_res['output'][-1500:]}\n```\n" if verify_res["ran"] else "")
+    )
+    return _finish_swarm(
+        args=args,
+        out_dir=out_dir,
+        board=board,
+        topology=topology,
+        cwd=cwd,
+        all_runs=all_runs,
+        started_at=t_all,
+        verdict=verdict,
+        verify_res=verify_res,
+        diff_stat=diff_stat,
+        final_text=final_text,
+    )
+
+
+def _finish_swarm(
+    *,
+    args: argparse.Namespace,
+    out_dir: Path,
+    board: SwarmBoard,
+    topology: str,
+    cwd: str,
+    all_runs: list[dict],
+    started_at: float,
+    verdict: dict,
+    verify_res: dict,
+    diff_stat: str,
+    final_text: str,
+) -> int:
+    provider_breakdown: dict[str, int] = {}
+    for r in all_runs:
+        pid = r.get("provider") or "unknown"
+        provider_breakdown[pid] = provider_breakdown.get(pid, 0) + 1
+    total_usage = aggregate_usages(all_runs)
+    elapsed = round(time.time() - started_at, 2)
+    ok = bool(verdict.get("approved")) and bool(verify_res.get("ok", True))
+
+    report_path = out_dir / "final_report.md"
+    report_path.write_text(final_text, encoding="utf-8")
+
+    summary = {
+        "ok": ok,
+        "topology": topology,
+        "host": socket.gethostname(),
+        "platform": platform.system(),
+        "cwd": cwd,
+        "out_dir": str(out_dir),
+        "board_path": str(board.path),
+        "report_path": str(report_path),
+        "verdict": verdict,
+        "verification": verify_res,
+        "diff_stat": diff_stat,
+        "elapsed_sec": elapsed,
+        "agent_runs": len(all_runs),
+        "provider_breakdown": provider_breakdown,
+        "total_usage": total_usage,
+        "runs": [
+            {
+                "role": r.get("role"),
+                "ok": r.get("ok"),
+                "provider": r.get("provider"),
+                "elapsed_sec": r.get("elapsed_sec"),
+                "sessionId": r.get("sessionId"),
+                "usage": r.get("usage"),
+            }
+            for r in all_runs
+        ],
+        "final_report": final_text,
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"=== GLM-5.4 Swarm 完成 [{verdict.get('verdict')}] | topology={topology} "
+            f"| {len(all_runs)} 个 Agent 轮次 | 耗时 {elapsed}s | 请求 {total_usage['modelRequestCount']} 次 "
+            f"| total={format_tokens(total_usage['totalTokens'])} "
+            f"(in={format_tokens(total_usage['inputTokens'])}, cache={format_tokens(total_usage['cacheReadTokens'])}, "
+            f"out={format_tokens(total_usage['outputTokens'])}) ==="
+        )
+        print(f"Shared Board : {board.path}")
+        print(f"Final Report : {report_path}")
+        print(f"Providers    : {provider_breakdown}\n")
+        print(final_text)
+
+    return 0 if ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zcode_runner.py",
@@ -1413,6 +2473,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--model", help="覆盖模型 ID（默认 GLM-5.4）")
     p_run.add_argument("--reasoning", choices=["low", "high", "max"], help="推理强度（默认 high）")
     p_run.add_argument("--provider", help="强制指定 provider id（跳过自动主备切换）")
+    p_run.add_argument(
+        "--workflow-mode",
+        choices=["disabled", "onDemand", "alwaysOn"],
+        help="解锁 ZCode 原生动态多阶段工作流引擎（CreateWorkflow，推荐复杂任务传 alwaysOn）",
+    )
+    p_run.add_argument("--target", help="激活 ZCode 原生目标自检闭环（goal_verification 验收目标）")
+    p_run.add_argument("--target-replace", action="store_true", help="替换已有会话的 --target 目标")
+    p_run.add_argument(
+        "--native-team",
+        action="store_true",
+        help="引导 GLM-5.4 主动调用 ZCode 原生并行 SubAgent（Agent/SendMessage/CreateWorkflow）",
+    )
     p_run.add_argument("--resume", help="续接指定 ZCode sessionId (sess_...)")
     p_run.add_argument("-c", "--continue", dest="cont", action="store_true", help="续接当前目录最近会话")
     p_run.add_argument("--timeout", type=int, help="超时时间（秒，默认 600）")
@@ -1446,6 +2518,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_fan.add_argument("--heartbeat", type=int, default=20, help="长轮次心跳提示间隔（秒，默认 20）")
     p_fan.add_argument("--json", action="store_true", help="输出聚合 JSON 结果")
     p_fan.set_defaults(func=cmd_fanout)
+
+    p_sw = sub.add_parser(
+        "swarm",
+        help="类 /swarm 的多 GLM-5.4 协同蜂群：共享黑板 + 双 Key 并发 + 可选 Git Worktree 隔离 + 独立 Reviewer 自动修复闭环",
+    )
+    p_sw.add_argument("-p", "--prompt", help="任务目标指令文本")
+    p_sw.add_argument("--prompt-file", help="从文件读取任务目标规格说明")
+    p_sw.add_argument("--cwd", default=".", help="目标项目目录（默认当前目录）")
+    p_sw.add_argument("--attach", action="append", help="附带设计文档/参考文件路径（可重复）")
+    p_sw.add_argument(
+        "--topology",
+        choices=["full", "research-debate", "code-review"],
+        default="full",
+        help="协同拓扑：full（并行调研→拆片→并行编码→交叉Review自愈）、research-debate（并行调研→交叉辩论→共识简报，只读）、code-review（跳过调研直接拆片编码+Review闭环）",
+    )
+    p_sw.add_argument("--workers", type=int, default=3, help="并行 GLM-5.4 工作者数量（1–4，默认 3）")
+    p_sw.add_argument("--worktree", action="store_true", help="为并行 Coder 启用独立 Git Worktree 分支隔离并自动 squash 合并")
+    p_sw.add_argument("--verify-cmd", help="可选：显式指定验收测试命令（覆盖 Architect 自动推断的 verify_cmd）")
+    p_sw.add_argument("--max-review-rounds", type=int, default=2, help="独立 Reviewer 审查与打回修复的最大轮数（默认 2）")
+    p_sw.add_argument("--model", help="覆盖模型 ID（默认 GLM-5.4）")
+    p_sw.add_argument("--reasoning", choices=["low", "high", "max"], default="low", help="Architect/Coder 推理强度（默认 low）")
+    p_sw.add_argument("--scout-reasoning", choices=["low", "high", "max"], default="low", help="Scout/Reviewer 推理强度（默认 low）")
+    p_sw.add_argument(
+        "--workflow-mode",
+        choices=["disabled", "onDemand", "alwaysOn"],
+        help="可选：在 Coder 内部同时解锁 ZCode 原生动态工作流（alwaysOn/onDemand）",
+    )
+    p_sw.add_argument("--no-balance-keys", action="store_true", help="关闭主备双 Key 轮询负载均衡")
+    p_sw.add_argument("--timeout", type=int, help="单个 Agent 阶段超时秒数（默认 600）")
+    p_sw.add_argument("--out-dir", help="共享黑板 board.md、final_report.md 与 summary.json 输出目录（默认系统临时目录）")
+    p_sw.add_argument("--no-progress", action="store_true", help="关闭 stderr 实时进度流")
+    p_sw.add_argument("--progress-file", help="将蜂群各阶段实时进展写入日志文件")
+    p_sw.add_argument("--heartbeat", type=int, default=20, help="长轮次心跳提示间隔（秒，默认 20）")
+    p_sw.add_argument("--json", action="store_true", help="输出结构化 JSON 摘要")
+    p_sw.set_defaults(func=cmd_swarm)
 
     p_doc = sub.add_parser("doctor", help="检查当前机器（本地/远程）ZCode 运行时与模型配置")
     p_doc.add_argument("--live", action="store_true", help="执行真实 GLM-5.4 连通性测试（逐个测试主备 Key）")
