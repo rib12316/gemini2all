@@ -97,12 +97,13 @@ def ensure_zcode_agent_presets(target_dir: Path) -> list[Path]:
 class LiveSwarmBoard:
     """Thread-safe shared board with Markdown log, JSONL event stream, live_board.html, and human_inbox.md."""
 
-    def __init__(self, out_dir: Path, goal: str, topology: str, cwd: str) -> None:
+    def __init__(self, out_dir: Path, goal: str, topology: str, cwd: str, enable_html: bool = False) -> None:
         self.out_dir = out_dir
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.board_path = out_dir / "board.md"
         self.events_path = out_dir / "events.jsonl"
-        self.html_path = out_dir / "live_board.html"
+        self.enable_html = enable_html
+        self.html_path: Path | None = (out_dir / "live_board.html") if enable_html else None
         self.inbox_path = out_dir / "human_inbox.md"
         self.goal = goal
         self.topology = topology
@@ -128,8 +129,8 @@ class LiveSwarmBoard:
             f"- **Topology**: `{topology}`\n"
             f"- **Workspace**: `{cwd}`\n"
             f"- **Started**: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"- **Live Viewer**: `{self.html_path}`\n"
-            f"- **Human Interjection**: 在 `{self.inbox_path}` 写入一行指示，下一轮事件循环会自动置顶唤醒 `@coordinator` 纠偏。\n\n"
+            + (f"- **Live Viewer**: `{self.html_path}`\n" if self.html_path else "")
+            + f"- **Human Interjection**: 在 `{self.inbox_path}` 写入一行指示，下一轮事件循环会自动置顶唤醒 `@coordinator` 纠偏。\n\n"
             f"## Goal\n\n{goal.strip()}\n\n---\n",
             encoding="utf-8",
         )
@@ -230,7 +231,9 @@ class LiveSwarmBoard:
             pass
 
     def _render_html_locked(self) -> None:
-        """Write a self-contained auto-refreshing chat-style live dashboard (zero external deps)."""
+        """Write a self-contained auto-refreshing chat-style live dashboard when --html is enabled."""
+        if not self.enable_html or self.html_path is None:
+            return
         elapsed = int(time.time() - self.started_at)
         is_running = self.stats["status"] == "running"
         refresh_meta = '<meta http-equiv="refresh" content="3">' if is_running else ""
@@ -460,6 +463,7 @@ def run_dynamic_swarm(
     providers: list[dict],
     failover_keywords: list[str],
     runtime: dict,
+    enable_html: bool = False,
     # Dependency injection of runner helpers for clean modularity & unit testing
     call_agent_fn: Callable[..., dict],
     extract_json_fn: Callable[[str], dict | None],
@@ -473,7 +477,7 @@ def run_dynamic_swarm(
     format_tokens_fn: Callable[[int], str],
 ) -> dict[str, Any]:
     """Execute Swarm 3.0: live @coordinator + dynamic workers + @mention wakeups + inner ZCode workflows."""
-    board = LiveSwarmBoard(out_dir=out_dir, goal=goal, topology="dynamic", cwd=cwd)
+    board = LiveSwarmBoard(out_dir=out_dir, goal=goal, topology="dynamic", cwd=cwd, enable_html=enable_html)
     # Install specialist presets in ~/.zcode/agents/ so every ZCode session sees them without dirtying git status
     try:
         ensure_zcode_agent_presets(Path.home())
@@ -515,7 +519,9 @@ def run_dynamic_swarm(
     live_log(
         f"[swarm-3.0] 启动双层自由蜂群 (max_workers={max_workers}, max_events={max_events}, "
         f"worktree={'READY' if (allow_worktree and git_clean_start) else 'OFF'}, "
-        f"直播看板={board.html_path})"
+        f"board={board.board_path}"
+        + (f", html={board.html_path}" if board.html_path else "")
+        + ")"
     )
 
     def spawn_worker(spec: dict[str, Any]) -> tuple[str, str] | None:
@@ -949,8 +955,8 @@ def run_dynamic_swarm(
         f"- **状态**: `{'PASS' if (finished_cleanly and verify_res['ok']) else 'NEEDS_REVIEW'}`\n"
         f"- **参与成员 ({len(workers) + 1})**: `@coordinator`"
         + (", " + ", ".join(f"`@{n}` ({w['role']})" for n, w in workers.items()) if workers else "")
-        + f"\n- **实时直播看板**: `{board.html_path}`\n"
-        f"- **完整消息板**: `{board.board_path}`\n\n"
+        + (f"\n- **HTML 看板**: `{board.html_path}`" if board.html_path else "")
+        + f"\n- **完整消息板**: `{board.board_path}`\n\n"
         f"## Coordinator 交付总结\n\n{final_report.strip()}\n\n"
         f"## 实际代码变更 (`git diff --stat`)\n```\n{diff_stat}\n```\n"
         + (f"\n## 验收测试输出 (rc={verify_res['rc']})\n```\n{verify_res['output'][-2000:]}\n```\n" if verify_res["ran"] else "")
@@ -973,7 +979,7 @@ def run_dynamic_swarm(
         "cwd": cwd,
         "out_dir": str(out_dir),
         "board_path": str(board.board_path),
-        "html_path": str(board.html_path),
+        "html_path": str(board.html_path) if board.html_path else None,
         "events_path": str(board.events_path),
         "inbox_path": str(board.inbox_path),
         "report_path": str(report_path),

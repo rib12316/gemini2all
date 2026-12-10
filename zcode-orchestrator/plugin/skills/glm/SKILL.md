@@ -51,50 +51,51 @@ description: >-
 
 ---
 
-## 双层 GLM Swarm 3.0 协同哲学与调度矩阵（高度自治 + 打破黑盒 + 为 Gemini 省 90%+ Token）
+## 双层 GLM Swarm 3.0 协同哲学与 3 档自动分流规则（高度自治 + 纯文字透明播报 + 省 90%+ Gemini Token）
 
-在 `/glm` 模式下，严格奉行 **「Gemini 管方向与拍板，GLM 蜂群管调研、方案细化、自主执行与集体排障，全程透明直播」**：
-- **严禁 Gemini 微观指导**：不要替 GLM 读遍源码再写逐行修改指令！Gemini 只给「大方向判断 + 关键边界/约束」，把具体调研和方案细化交给 GLM 群体，等 GLM 反馈后再由 Gemini/用户拍板大致方案；拍板后把完整实施自主权交给 GLM 蜂群，遇到报错/设计卡点由 GLM 内部 `@mention` 队友或动态招 `@debugger` 用群体智慧自解。
-- **严禁黑盒干等（必须实时可视化互动）**：
-  1. 每次启动 `swarm` 时，**先显式指定 `--out-dir`**，并立刻把可点击的 **`live_board.html`**（彩色群聊直播看板，每 3 秒自动刷新）、**`board.md`** 和 **`human_inbox.md`**（用户随时写一行字即可中途插话纠偏）展示给用户；
-  2. 后台运行超过 ~25–30 秒时，读取 `events.jsonl`（或运行 `zcode_runner.py watch-swarm --dir <out_dir>`），用 **2–3 句人话同步群聊进展**（刚招募了谁、谁 `@` 了谁、遇到什么卡点、怎么在解决），让用户清晰知道 GLM 有没有按预期工作；
-  3. 结案时把 GLM 产出的 **「诚实执行交付报告」**（真实改了哪些文件、中途踩过哪些坑与群体如何改方案、真实测试命令与输出）交回 Gemini 做 1 轮精准验收。
+在 `/glm` 模式下，严格奉行 **「Gemini 管方向与拍板，GLM 管调研、方案细化、自主执行与集体排障，过程纯文字透明播报」**：
+- **严禁 Gemini 微观指导**：不要替 GLM 读遍源码再写逐行修改指令！Gemini 只给「大方向判断 + 关键边界/约束」，把具体调研和方案讨论交给 GLM，等 GLM 反馈后再由 Gemini/用户拍板大致方案；拍板后把完整实施自主权交给 GLM，遇错由 GLM 内部 `@mention` 队友或动态招 `@debugger` 群体智慧自解。
+- **严禁黑盒干等（纯文字实时互动播报，不推 HTML 可视化）**：
+  1. 后台运行超过 ~25–30 秒时，读取 `events.jsonl`（或执行 `zcode_runner.py watch-swarm --dir <out_dir>`）或 `--progress-file`，用 **2–3 句精炼纯文字**向用户同步当前群聊动态（刚招募了谁、谁 `@` 了谁、遇到什么卡点、准备怎么修），让用户清楚知道 GLM 是否按预期工作；
+  2. 需要中途纠偏时，可直接把用户的指示追加写入 `<out_dir>/human_inbox.md`，下一轮事件循环会自动置顶唤醒 `@coordinator` 调整方向；
+  3. 结案时把 GLM 产出的 **「诚实执行交付报告」**（真实改了哪些文件、中途踩过哪些坑与群体改方案记录、真实测试命令与输出、遗留项）交回 Gemini 做 1 轮精准验收。
 
-### 1. 主力首选：Swarm 3.0 双层自由蜂群（`swarm --topology dynamic`，默认）
-外层复刻 `/swarm`（活 `@coordinator` 动态招人 + 公开消息板 + 任意 `@mention` 休眠唤醒 `--resume` + 双 Key 并发 + 可选 `--worktree` 隔离 + `human_inbox.md` 插话），内层按需为重活 Worker 自动开启 ZCode 0.17.1 原生 `--workflow-mode alwaysOn`（`CreateWorkflow` + 并发子代理）与 `.zcode/agents/*.md` 专家角色：
+### Gemini 自动判定 3 档分流表（不杀鸡用牛刀）
 
-```bash
-python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py swarm \
-  --cwd "<工作区绝对路径>" \
-  --topology dynamic \
-  --workers 6 \
-  --max-events 16 \
-  --worktree \
-  --verify-cmd "<验收测试命令>" \
-  --out-dir "<可视化看板输出目录>" \
-  --prompt-file "<大方向与验收标准>" \
-  --json
-```
-- **仅需调研 + 方案辩论反馈给 Gemini 拍板时**（不改代码）：用 `--topology research-debate --workers 3`（多 Scout 双 Key 并行调研 → 读黑板互相质疑辩论 → 输出浓缩方案选项）；
-- **实时查看群聊流**：`python3 .../zcode_runner.py watch-swarm --dir "<out_dir>" -f`。
+| 档位 | 适用场景（由 Gemini 自动判断，用户也可点名覆盖） | 推荐命令 |
+| :--- | :--- | :--- |
+| **第 1 档：单兵快打** | 单文件修改、明确小 Bug、小范围脚本/文档改动、定向返工（`--resume`） | `run --mode yolo --reasoning low`（最快最稳，**绝不拉蜂群浪费时间**） |
+| **第 2 档：单模块原生多代理** | 单模块重度重构、需搜很多文件再改、有明确自检验收目标 | `run --workflow-mode alwaysOn --native-team --target "<验收目标>" --mode yolo --reasoning low`（ZCode 0.17.1 原生，协调损耗最低） |
+| **第 3 档：双层自由蜂群（Swarm 3.0）** | 跨 ≥3 模块大功能开发、复杂架构方案权衡/辩论、难定位多因素排障 | `swarm --topology dynamic --workers 6 --max-events 16 [--worktree] --verify-cmd "<测试命令>"`（纯调研辩论不改代码则用 `--topology research-debate --workers 3`） |
 
-### 2. 单模块原生加速：ZCode 0.17.1 原生动态工作流（`run --workflow-mode alwaysOn`）
-适合单模块深度重构或有明确目标自检的任务：
-```bash
-python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py run \
-  --cwd "<工作区绝对路径>" \
-  --prompt-file "<任务规格文件>" \
-  --workflow-mode alwaysOn \
-  --native-team \
-  --target "<必须满足的验收目标>" \
-  --mode yolo \
-  --reasoning low \
-  --json
-```
-
-### 3. 轻量精准派发：`fanout` / 普通 `run`
-- 只需自定义 2–4 个固定调研问题时，用 `fanout --mode plan --reasoning low --task "维度A::..." --task "维度B::..."`；
-- 极简单步修改或定向返工时，用 `run --resume <sessionId>`。
+#### 常用命令速查
+- **第 3 档（Swarm 3.0 自由蜂群，默认纯文本输出；如需 HTML 看板才加 `--html`）**：
+  ```bash
+  python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py swarm \
+    --cwd "<工作区绝对路径>" \
+    --topology dynamic \
+    --workers 6 \
+    --max-events 16 \
+    --worktree \
+    --verify-cmd "<验收测试命令>" \
+    --out-dir "<输出目录>" \
+    --prompt-file "<大方向与验收标准>" \
+    --json
+  ```
+  实时查看纯文字群聊流：`python3 .../zcode_runner.py watch-swarm --dir "<out_dir>" -f`。
+- **第 2 档（ZCode 原生动态工作流 + 目标自检）**：
+  ```bash
+  python3 ~/.gemini/config/plugins/zcode-glm-delegator/scripts/zcode_runner.py run \
+    --cwd "<工作区绝对路径>" \
+    --prompt-file "<任务规格文件>" \
+    --workflow-mode alwaysOn \
+    --native-team \
+    --target "<必须满足的验收目标>" \
+    --mode yolo \
+    --reasoning low \
+    --json
+  ```
+- **第 1 档 / 固定维度并行**：单任务用 `run`，固定 2–4 维度只读速查用 `fanout --mode plan --reasoning low`，定向修复用 `run --resume <sessionId>`。
 
 ---
 

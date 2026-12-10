@@ -972,7 +972,7 @@ class GlmSwarm3DynamicTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td)
-            board = swarm_engine.LiveSwarmBoard(out_dir=out_dir, goal="Optimize vLLM", topology="dynamic", cwd=td)
+            board = swarm_engine.LiveSwarmBoard(out_dir=out_dir, goal="Optimize vLLM", topology="dynamic", cwd=td, enable_html=True)
             board.set_member("coordinator", role="Lead", state="working", mode="plan")
             board.set_member("kernel-dev", role="CUDA Expert", state="waiting", mode="yolo", worktree=True, deep=True)
             board.post("coordinator", "Spawning @kernel-dev", mentions=["kernel-dev"])
@@ -1095,8 +1095,10 @@ class GlmSwarm3DynamicTests(unittest.TestCase):
             test_calls = [c for c in calls if c["tag"] == "swarm:test-eng"]
             self.assertEqual(len(test_calls), 2)
             self.assertIsNotNone(test_calls[1]["resume"])
-            # Live dashboard, events stream, and human interjection inbox must exist!
-            self.assertTrue((out_dir / "live_board.html").is_file())
+            # Default mode is plain-text only (live_board.html opt-in via --html)
+            self.assertIsNone(summary["html_path"])
+            self.assertFalse((out_dir / "live_board.html").exists())
+            self.assertTrue((out_dir / "board.md").is_file())
             self.assertTrue((out_dir / "events.jsonl").is_file())
             self.assertTrue((out_dir / "human_inbox.md").is_file())
             # Also verify ensure_zcode_agent_presets creates the 4 bundled specialist agent files cleanly

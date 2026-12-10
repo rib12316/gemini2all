@@ -42,12 +42,11 @@
   python zcode-orchestrator/deploy.py remote --ssh <别名> --live
   ```
   > 若仓库目录下未放 `config.json`，`deploy.py` 会自动回退读取本机已安装的 `~/.gemini/config/plugins/zcode-glm-delegator/config.json`。
-- **GLM Swarm 3.0 双层自由蜂群命令**：
-  - 双层合体默认模式（活 `@coordinator` 动态招人 + 公开消息板 + `@mention` 休眠唤醒 + `live_board.html` 实时直播看板 + `human_inbox.md` 中途插话 + 重活 Worker 内层自动开 ZCode `alwaysOn`）：
-    `python zcode_runner.py swarm --cwd <repo> --topology dynamic --workers 6 --max-events 16 [--worktree] -p "<大方向与验收目标>"`
-  - 实时围观群聊流：`python zcode_runner.py watch-swarm -f`
-  - 单模块解锁 ZCode 0.17.1 原生动态工作流 + 目标自检：
-    `python zcode_runner.py run --cwd <repo> --workflow-mode alwaysOn --native-team --target "<验收目标>" -p "<任务>"`
+- **GLM Swarm 3.0 3 档自动分流命令**：
+  - 第 1 档（单文件/小改）：`python zcode_runner.py run --cwd <repo> --mode yolo --reasoning low -p "<任务>"`
+  - 第 2 档（单模块重度改造，解锁 ZCode 原生动态工作流 + 目标自检）：`python zcode_runner.py run --cwd <repo> --workflow-mode alwaysOn --native-team --target "<验收目标>" -p "<任务>"`
+  - 第 3 档（跨多模块/复杂方案/疑难排障，Swarm 3.0 活 `@coordinator` + `@mention` 网状协作 + `board.md`/`events.jsonl` 纯文本直播 + `human_inbox.md` 中途插话；如需 HTML 看板才加 `--html`）：`python zcode_runner.py swarm --cwd <repo> --topology dynamic --workers 6 --max-events 16 [--worktree] -p "<大方向与验收目标>"`
+  - 纯文字群聊追踪：`python zcode_runner.py watch-swarm -f`
 
 ---
 

@@ -1929,6 +1929,7 @@ def cmd_swarm(args: argparse.Namespace) -> int:
             providers=providers,
             failover_keywords=failover_keywords,
             runtime=runtime,
+            enable_html=bool(getattr(args, "html", False)),
             call_agent_fn=_swarm_call_agent,
             extract_json_fn=extract_json_block,
             safe_name_fn=_safe_filename,
@@ -1951,7 +1952,8 @@ def cmd_swarm(args: argparse.Namespace) -> int:
                 f"(in={format_tokens(tu['inputTokens'])}, cache={format_tokens(tu['cacheReadTokens'])}, "
                 f"out={format_tokens(tu['outputTokens'])}) ==="
             )
-            print(f"Live Board   : {summary['html_path']}")
+            if summary.get("html_path"):
+                print(f"Live Board   : {summary['html_path']}")
             print(f"Shared Board : {summary['board_path']}")
             print(f"Final Report : {summary['report_path']}")
             print(f"Providers    : {summary['provider_breakdown']}\n")
@@ -2687,6 +2689,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sw.add_argument("--no-balance-keys", action="store_true", help="关闭主备双 Key 轮询负载均衡")
     p_sw.add_argument("--timeout", type=int, help="单个 Agent 阶段超时秒数（默认 600）")
     p_sw.add_argument("--out-dir", help="共享黑板 board.md、final_report.md 与 summary.json 输出目录（默认系统临时目录）")
+    p_sw.add_argument("--html", action="store_true", help="可选：额外生成自动刷新 HTML 看板 live_board.html（默认关闭，仅输出纯文本）")
     p_sw.add_argument("--no-progress", action="store_true", help="关闭 stderr 实时进度流")
     p_sw.add_argument("--progress-file", help="将蜂群各阶段实时进展写入日志文件")
     p_sw.add_argument("--heartbeat", type=int, default=20, help="长轮次心跳提示间隔（秒，默认 20）")
