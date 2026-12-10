@@ -586,10 +586,24 @@ def run_dynamic_swarm(
         return name, brief
 
     def wake_workers_parallel(wake_batch: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
-        """Wake one or more workers concurrently; return any peer @mentions emitted by them."""
+        """Wake one or more workers concurrently (coalescing duplicate targets so one sessionId never races)."""
         nonlocal event_count
         if not wake_batch:
             return []
+
+        # Coalesce multiple messages to the same worker into a single wake turn
+        merged: dict[str, list[tuple[str, str]]] = {}
+        for target_name, sender, msg_text in wake_batch:
+            merged.setdefault(target_name, []).append((sender, msg_text))
+        dedup_batch: list[tuple[str, str, str]] = []
+        for target_name, items in merged.items():
+            if len(items) == 1:
+                dedup_batch.append((target_name, items[0][0], items[0][1]))
+            else:
+                combined_sender = ", ".join(dict.fromkeys(s for s, _ in items))
+                combined_msg = "\n\n".join(f"From @{s}:\n{m}" for s, m in items)
+                dedup_batch.append((target_name, combined_sender, combined_msg))
+        wake_batch = dedup_batch
 
         valid_names = set(workers.keys()) | {"coordinator"}
         roster_summary = "\n".join(
@@ -728,14 +742,19 @@ def run_dynamic_swarm(
             if human_msg:
                 live_log(f"[swarm-3.0] 🙋 收到用户中途插话: {human_msg[:120]}")
 
-            # First drain any direct peer-to-peer @mentions (1 hop per round so coordinator stays in the loop!)
-            if pending_wakes:
-                batch = pending_wakes[:max_workers]
+            # First drain any direct peer-to-peer @mentions (only if we still leave budget for coordinator wrap-up!)
+            if pending_wakes and (max_events - event_count) > 1:
+                # Coalesce duplicates and cap to leave at least 1 event for coordinator
+                uniq_targets = list(dict.fromkeys(x[0] for x in pending_wakes))
+                allowed_targets = set(uniq_targets[: max(1, min(max_workers, max_events - event_count - 1))])
+                batch = [x for x in pending_wakes if x[0] in allowed_targets]
                 pending_wakes = []
-                live_log(f"[swarm-3.0] ⚡ 同伴 @mention 自动并行唤醒: {[x[0] for x in batch]}")
+                live_log(f"[swarm-3.0] ⚡ 同伴 @mention 自动并行唤醒: {list(allowed_targets)}")
                 wake_workers_parallel(batch)
                 if event_count >= max_events:
                     break
+            elif pending_wakes:
+                pending_wakes = []
 
             board.set_member("coordinator", state="working")
             remaining = max(0, max_events - event_count)
@@ -871,6 +890,45 @@ def run_dynamic_swarm(
 
         if verify_cmd and not verify_res["ran"]:
             verify_res = run_verify_fn(cwd, verify_cmd)
+
+        # If budget ran out right after workers replied, give @coordinator 1 final wrap-up turn to synthesize
+        if not finished_cleanly and workers:
+            live_log("[swarm-3.0] 🏁 唤醒预算已满，正在请 @coordinator 做最终汇总收口...")
+            wrap_prompt = (
+                "Event budget reached. Do NOT spawn or mention any more workers. "
+                "Output ONLY a ```json {\"thought\":\"...\",\"actions\":[{\"type\":\"finish\",\"report\":\"...\"}]} ``` block "
+                "synthesizing an honest execution report from the shared board below.\n\n"
+                f"=== SHARED MESSAGE BOARD ===\n{board.read_excerpt(max_chars=24000)}"
+            )
+            w_res = call_agent_fn(
+                role="coordinator-wrapup",
+                worker_index=alloc_idx(),
+                prompt=wrap_prompt,
+                cwd=cwd,
+                mode="plan",
+                model=model,
+                reasoning=reasoning,
+                timeout=timeout,
+                runtime=runtime,
+                providers=providers,
+                failover_keywords=failover_keywords,
+                balance_keys=balance_keys,
+                show_progress=show_progress,
+                progress_file=progress_file,
+                heartbeat=heartbeat,
+                claimed_files=claimed_files,
+                claim_lock=claim_lock,
+                emit_lock=emit_lock,
+                resume=coord_session_id,
+                disallowed_tools=["Agent", "Task", "CreateWorkflow"],
+            )
+            all_runs.append(w_res)
+            board.record_usage(w_res.get("provider") or "", w_res.get("usage"))
+            if w_res.get("ok"):
+                parsed_w = parse_coordinator_actions(w_res.get("response") or "", extract_json_fn)
+                final_report = parsed_w["final_report"] or parsed_w["thought"] or (w_res.get("response") or "")
+                board.post("coordinator", final_report, meta={"round": "final-wrapup", "provider": w_res.get("provider")})
+                finished_cleanly = True
 
         if not final_report:
             final_report = (
