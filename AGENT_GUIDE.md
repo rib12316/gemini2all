@@ -42,10 +42,11 @@
   python zcode-orchestrator/deploy.py remote --ssh <别名> --live
   ```
   > 若仓库目录下未放 `config.json`，`deploy.py` 会自动回退读取本机已安装的 `~/.gemini/config/plugins/zcode-glm-delegator/config.json`。
-- **GLM Swarm 2.0 双引擎协同命令**：
-  - 引擎 B（类 `/swarm` 共享黑板 + 双 Key 并发 + 可选 `--worktree` + 独立 Reviewer 自愈闭环）：
-    `python zcode_runner.py swarm --cwd <repo> --topology full|research-debate|code-review --workers 3 [--worktree] -p "<目标>"`
-  - 引擎 A（解锁 ZCode 0.17.1 原生动态工作流 `CreateWorkflow` + `Agent`/`SendMessage` + `--target` 目标自检）：
+- **GLM Swarm 3.0 双层自由蜂群命令**：
+  - 双层合体默认模式（活 `@coordinator` 动态招人 + 公开消息板 + `@mention` 休眠唤醒 + `live_board.html` 实时直播看板 + `human_inbox.md` 中途插话 + 重活 Worker 内层自动开 ZCode `alwaysOn`）：
+    `python zcode_runner.py swarm --cwd <repo> --topology dynamic --workers 6 --max-events 16 [--worktree] -p "<大方向与验收目标>"`
+  - 实时围观群聊流：`python zcode_runner.py watch-swarm -f`
+  - 单模块解锁 ZCode 0.17.1 原生动态工作流 + 目标自检：
     `python zcode_runner.py run --cwd <repo> --workflow-mode alwaysOn --native-team --target "<验收目标>" -p "<任务>"`
 
 ---

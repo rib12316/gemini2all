@@ -105,6 +105,8 @@ def stage_plugin_dir(target_dir: Path, include_builtin: bool = True) -> None:
     scripts_dir = target_dir / "scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(PROJECT_ROOT / "zcode_runner.py", scripts_dir / "zcode_runner.py")
+    if (PROJECT_ROOT / "swarm_engine.py").is_file():
+        shutil.copy2(PROJECT_ROOT / "swarm_engine.py", scripts_dir / "swarm_engine.py")
     cfg_src = resolve_config_path() or (PROJECT_ROOT / "config.json")
     if cfg_src.resolve() != (target_dir / "config.json").resolve():
         shutil.copy2(cfg_src, target_dir / "config.json")
@@ -194,6 +196,8 @@ def deploy_remote(
         (PROJECT_ROOT / "zcode_runner.py", f"{PLUGIN_NAME}/scripts/zcode_runner.py"),
         (cfg_src, f"{PLUGIN_NAME}/config.json"),
     ]
+    if (PROJECT_ROOT / "swarm_engine.py").is_file():
+        plugin_files.append((PROJECT_ROOT / "swarm_engine.py", f"{PLUGIN_NAME}/scripts/swarm_engine.py"))
     if builtin_path:
         plugin_files.append((builtin_path, f"{PLUGIN_NAME}/zcode-builtin.json"))
 

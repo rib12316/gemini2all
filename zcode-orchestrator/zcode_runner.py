@@ -1862,7 +1862,6 @@ def cmd_swarm(args: argparse.Namespace) -> int:
 
     cwd = str(Path(args.cwd).expanduser().resolve())
     topology = args.topology
-    num_workers = max(1, min(int(args.workers), 4))
     model = args.model or cfg.get("model", "GLM-5.4")
     scout_reasoning = args.scout_reasoning or "low"
     coder_reasoning = args.reasoning or cfg.get("reasoning_level", "low")
@@ -1879,6 +1878,66 @@ def cmd_swarm(args: argparse.Namespace) -> int:
     else:
         out_dir = Path(tempfile.gettempdir()) / "glm-swarm" / f"swarm-{run_id}"
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Swarm 3.0 Dynamic Two-Level Engine (Live @coordinator + @mention wakeups + live_board.html + inner ZCode workflow)
+    if topology == "dynamic":
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        import swarm_engine
+
+        max_dyn_workers = max(1, min(int(args.workers), 12))
+        max_events = max(2, int(getattr(args, "max_events", 16) or 16))
+        summary = swarm_engine.run_dynamic_swarm(
+            goal=goal,
+            cwd=cwd,
+            out_dir=out_dir,
+            model=model,
+            reasoning=coder_reasoning,
+            scout_reasoning=scout_reasoning,
+            max_workers=max_dyn_workers,
+            max_events=max_events,
+            timeout=timeout,
+            allow_worktree=bool(args.worktree),
+            default_workflow_mode=workflow_mode,
+            verify_cmd=(args.verify_cmd or "").strip(),
+            attachments=args.attach or [],
+            show_progress=show_progress,
+            progress_file=args.progress_file,
+            heartbeat=args.heartbeat,
+            balance_keys=balance_keys,
+            providers=providers,
+            failover_keywords=failover_keywords,
+            runtime=runtime,
+            call_agent_fn=_swarm_call_agent,
+            extract_json_fn=extract_json_block,
+            safe_name_fn=_safe_filename,
+            git_run_fn=_git_run,
+            is_git_repo_fn=_is_git_repo,
+            git_is_clean_fn=_git_is_clean,
+            git_diff_snapshot_fn=_git_diff_snapshot,
+            run_verify_fn=_run_verify_cmd,
+            aggregate_usages_fn=aggregate_usages,
+            format_tokens_fn=format_tokens,
+        )
+        if args.json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            tu = summary["total_usage"]
+            print(
+                f"=== GLM-5.4 Swarm 3.0 完成 [{'OK' if summary['ok'] else 'WARN'}] "
+                f"| {summary['agent_runs']} 次唤醒 | 耗时 {summary['elapsed_sec']}s | 请求 {tu['modelRequestCount']} 次 "
+                f"| total={format_tokens(tu['totalTokens'])} "
+                f"(in={format_tokens(tu['inputTokens'])}, cache={format_tokens(tu['cacheReadTokens'])}, "
+                f"out={format_tokens(tu['outputTokens'])}) ==="
+            )
+            print(f"Live Board   : {summary['html_path']}")
+            print(f"Shared Board : {summary['board_path']}")
+            print(f"Final Report : {summary['report_path']}")
+            print(f"Providers    : {summary['provider_breakdown']}\n")
+            print(summary["final_report"])
+        return 0 if summary["ok"] else 1
+
+    num_workers = max(1, min(int(args.workers), 4))
 
     board = SwarmBoard(out_dir / "board.md", goal=goal, topology=topology)
     claimed_files: set[str] = set()
@@ -2456,6 +2515,64 @@ def _finish_swarm(
     return 0 if ok else 1
 
 
+def cmd_watch_swarm(args: argparse.Namespace) -> int:
+    if args.dir:
+        sdir = Path(args.dir).expanduser().resolve()
+    else:
+        base = Path(tempfile.gettempdir()) / "glm-swarm"
+        runs = sorted(base.glob("swarm-*"), key=lambda p: p.stat().st_mtime, reverse=True) if base.is_dir() else []
+        if not runs:
+            print(f"未找到任何 GLM Swarm 运行记录 ({base})。", file=sys.stderr)
+            return 1
+        sdir = runs[0]
+
+    events_file = sdir / "events.jsonl"
+    if not events_file.is_file():
+        print(f"未找到事件流文件: {events_file}", file=sys.stderr)
+        return 1
+
+    print(f"=== GLM Swarm 实时消息流: {sdir.name} ===")
+    print(f"直播看板 : {sdir / 'live_board.html'}")
+    print(f"消息板   : {sdir / 'board.md'}")
+    print(f"用户插话 : {sdir / 'human_inbox.md'}\n")
+
+    seen = 0
+
+    def dump() -> None:
+        nonlocal seen
+        lines = events_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        for raw in lines[seen:]:
+            seen += 1
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                ev = json.loads(raw)
+            except ValueError:
+                continue
+            etype = ev.get("type")
+            if etype == "post":
+                m = ev.get("message") or {}
+                mentions = m.get("mentions") or []
+                to_s = (" -> " + ", ".join(f"@{x}" for x in mentions)) if mentions else ""
+                body_lines = (m.get("body") or "").splitlines()
+                preview = " ".join(body_lines)[:220]
+                print(f"[{m.get('ts')}] #{m.get('id')} @{m.get('author')}{to_s}: {preview}", flush=True)
+            elif etype == "status":
+                print(f"[{ev.get('ts')}] === SWARM STATUS: {ev.get('status')} ===", flush=True)
+
+    dump()
+    if args.follow:
+        print("(持续监听中，按 Ctrl+C 退出...)", flush=True)
+        try:
+            while True:
+                time.sleep(1.5)
+                dump()
+        except KeyboardInterrupt:
+            pass
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zcode_runner.py",
@@ -2529,11 +2646,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sw.add_argument("--attach", action="append", help="附带设计文档/参考文件路径（可重复）")
     p_sw.add_argument(
         "--topology",
-        choices=["full", "research-debate", "code-review"],
-        default="full",
-        help="协同拓扑：full（并行调研→拆片→并行编码→交叉Review自愈）、research-debate（并行调研→交叉辩论→共识简报，只读）、code-review（跳过调研直接拆片编码+Review闭环）",
+        choices=["dynamic", "full", "research-debate", "code-review"],
+        default="dynamic",
+        help="协同拓扑：dynamic（默认·Swarm 3.0 活 Coordinator + 动态招人 + @mention 网状协作 + 实时直播看板 + 内层原生工作流）、research-debate（并行调研→交叉辩论→共识简报）、full / code-review（固定流水线）",
     )
-    p_sw.add_argument("--workers", type=int, default=3, help="并行 GLM-5.4 工作者数量（1–4，默认 3）")
+    p_sw.add_argument("--workers", type=int, default=6, help="最大并行 GLM-5.4 成员数（dynamic 默认 6 最高 12；固定流水线最高 4）")
+    p_sw.add_argument("--max-events", type=int, default=16, help="dynamic 模式最大 Agent 唤醒总轮数防死循环护栏（默认 16）")
     p_sw.add_argument("--worktree", action="store_true", help="为并行 Coder 启用独立 Git Worktree 分支隔离并自动 squash 合并")
     p_sw.add_argument("--verify-cmd", help="可选：显式指定验收测试命令（覆盖 Architect 自动推断的 verify_cmd）")
     p_sw.add_argument("--max-review-rounds", type=int, default=2, help="独立 Reviewer 审查与打回修复的最大轮数（默认 2）")
@@ -2553,6 +2671,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sw.add_argument("--heartbeat", type=int, default=20, help="长轮次心跳提示间隔（秒，默认 20）")
     p_sw.add_argument("--json", action="store_true", help="输出结构化 JSON 摘要")
     p_sw.set_defaults(func=cmd_swarm)
+
+    p_wsw = sub.add_parser("watch-swarm", help="实时围观 GLM Swarm 3.0 内部成员的 @mention 交互消息流")
+    p_wsw.add_argument("--dir", help="指定 Swarm 输出目录（默认自动定位最近一次运行的目录）")
+    p_wsw.add_argument("-f", "--follow", action="store_true", help="持续跟踪新消息（类似 tail -f）")
+    p_wsw.set_defaults(func=cmd_watch_swarm)
 
     p_doc = sub.add_parser("doctor", help="检查当前机器（本地/远程）ZCode 运行时与模型配置")
     p_doc.add_argument("--live", action="store_true", help="执行真实 GLM-5.4 连通性测试（逐个测试主备 Key）")

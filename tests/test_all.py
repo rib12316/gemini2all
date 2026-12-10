@@ -965,5 +965,146 @@ class GlmSwarm2Tests(unittest.TestCase):
             self.assertTrue((out_dir / "summary.json").is_file())
 
 
+class GlmSwarm3DynamicTests(unittest.TestCase):
+    def test_live_board_html_events_and_human_inbox(self):
+        sys.path.insert(0, str(REPO_ROOT / "zcode-orchestrator"))
+        import swarm_engine
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            board = swarm_engine.LiveSwarmBoard(out_dir=out_dir, goal="Optimize vLLM", topology="dynamic", cwd=td)
+            board.set_member("coordinator", role="Lead", state="working", mode="plan")
+            board.set_member("kernel-dev", role="CUDA Expert", state="waiting", mode="yolo", worktree=True, deep=True)
+            board.post("coordinator", "Spawning @kernel-dev", mentions=["kernel-dev"])
+            board.record_usage("bigmodel-api-primary", {"modelRequestCount": 2, "inputTokens": 20000, "cacheReadTokens": 15000, "outputTokens": 500, "totalTokens": 20500})
+
+            # Simulate human mid-flight interjection
+            (out_dir / "human_inbox.md").write_text("Focus on FP8 path first!\n", encoding="utf-8")
+            got = board.poll_human_inbox()
+            self.assertEqual(got, "Focus on FP8 path first!")
+            self.assertIsNone(board.poll_human_inbox())  # already consumed
+
+            html_txt = (out_dir / "live_board.html").read_text(encoding="utf-8")
+            self.assertIn("@kernel-dev", html_txt)
+            self.assertIn("native-workflow", html_txt)
+            self.assertIn("Focus on FP8 path first!", html_txt)
+            self.assertIn("75%", html_txt)  # cache hit ratio
+            events = [json.loads(l) for l in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertTrue(any(e.get("type") == "post" and e["message"]["author"] == "human" for e in events))
+
+    def test_dynamic_swarm_spawn_peer_mention_deep_workflow_and_finish(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg_file = td_path / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "model": "GLM-5.4",
+                        "providers": [
+                            {"id": "p-primary", "apiKey": "k1"},
+                            {"id": "p-backup", "apiKey": "k2"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = td_path / "swarm3_out"
+            calls = []
+            coord_turn = {"n": 0}
+            dev_turn = {"n": 0}
+
+            def fake_run_once(**kwargs):
+                tag = kwargs.get("worker_tag", "")
+                calls.append(
+                    {
+                        "tag": tag,
+                        "provider": kwargs["active_provider"]["id"],
+                        "resume": kwargs.get("resume"),
+                        "workflow_mode": kwargs.get("workflow_mode"),
+                        "target": kwargs.get("target"),
+                    }
+                )
+                sid = f"sess_{len(calls)}"
+                if tag == "swarm:coordinator":
+                    coord_turn["n"] += 1
+                    if coord_turn["n"] == 1:
+                        resp = (
+                            "```json\n"
+                            '{"thought":"Recruit @api-dev (deep) and @test-eng","actions":['
+                            '{"type":"spawn","name":"api-dev","role":"API Coder","mode":"yolo","deep":true,"target":"API clean","brief":"Implement API"},'
+                            '{"type":"spawn","name":"test-eng","role":"Test Engineer","mode":"plan","brief":"Inspect tests"}'
+                            "]}\n```"
+                        )
+                    else:
+                        resp = (
+                            "```json\n"
+                            '{"thought":"Peer alignment finished, wrapping up.","actions":['
+                            '{"type":"finish","report":"Actual changes verified by @api-dev and @test-eng."}'
+                            "]}\n```"
+                        )
+                elif tag == "swarm:api-dev":
+                    dev_turn["n"] += 1
+                    resp = (
+                        "```json\n"
+                        '{"status":"working","message":"Changed signature to v2, asking @test-eng to verify","mentions":[{"to":"test-eng","message":"Please check v2 signature"}]}\n```'
+                    )
+                else:
+                    resp = (
+                        "```json\n"
+                        '{"status":"done","message":"Verified v2 signature with @api-dev!","mentions":[{"to":"coordinator","message":"All aligned"}]}\n```'
+                    )
+                return (
+                    0,
+                    json.dumps({"sessionId": sid, "response": resp, "usage": {"modelRequestCount": 1, "totalTokens": 200}}),
+                    "",
+                    {"sessionId": sid, "response": resp, "usage": {"modelRequestCount": 1, "totalTokens": 200}},
+                )
+
+            parser = zcode_runner.build_parser()
+            args = parser.parse_args(
+                [
+                    "--config", str(cfg_file),
+                    "swarm",
+                    "--cwd", str(td_path),
+                    "--topology", "dynamic",
+                    "--workers", "6",
+                    "--max-events", "12",
+                    "--out-dir", str(out_dir),
+                    "--no-progress",
+                    "--json",
+                    "-p", "Design and implement v2 API collaboratively",
+                ]
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch.object(zcode_runner, "find_zcode_runtime", return_value={"kind": "node-cjs", "cmd": ["node", "zcode.cjs"], "builtin_cfg": None}),
+                mock.patch.object(zcode_runner, "run_once", side_effect=fake_run_once),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = zcode_runner.cmd_swarm(args)
+
+            self.assertEqual(rc, 0)
+            summary = json.loads(buf.getvalue())
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["topology"], "dynamic")
+            # api-dev had deep=true -> must unlock inner ZCode workflow_mode="alwaysOn" and target="API clean"!
+            api_call = next(c for c in calls if c["tag"] == "swarm:api-dev")
+            self.assertEqual(api_call["workflow_mode"], "alwaysOn")
+            self.assertEqual(api_call["target"], "API clean")
+            # test-eng must have been woken a SECOND time via peer @mention from api-dev with --resume!
+            test_calls = [c for c in calls if c["tag"] == "swarm:test-eng"]
+            self.assertEqual(len(test_calls), 2)
+            self.assertIsNotNone(test_calls[1]["resume"])
+            # Live dashboard, events stream, and human interjection inbox must exist!
+            self.assertTrue((out_dir / "live_board.html").is_file())
+            self.assertTrue((out_dir / "events.jsonl").is_file())
+            self.assertTrue((out_dir / "human_inbox.md").is_file())
+            # Also verify ensure_zcode_agent_presets creates the 4 bundled specialist agent files cleanly
+            import swarm_engine
+            created = swarm_engine.ensure_zcode_agent_presets(td_path / "home_sim")
+            self.assertEqual(len(created), 4)
+            self.assertTrue((td_path / "home_sim" / ".zcode" / "agents" / "swarm-debugger.md").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
