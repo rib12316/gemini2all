@@ -1105,6 +1105,16 @@ class GlmSwarm3DynamicTests(unittest.TestCase):
             self.assertEqual(len(created), 4)
             self.assertTrue((td_path / "home_sim" / ".zcode" / "agents" / "swarm-debugger.md").is_file())
 
+    def test_extract_json_block_tolerates_trailing_commas_and_prefers_actions(self):
+        raw = (
+            '```json\n{"thought": "go", "actions": [{"type": "spawn", "name": "a",},],}\n```\n'
+            '```json\n{"plan": "secondary exit-plan block"}\n```'
+        )
+        obj = zcode_runner.extract_json_block(raw)
+        self.assertIsNotNone(obj)
+        self.assertIn("actions", obj)
+        self.assertEqual(obj["actions"][0]["name"], "a")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1499,48 +1499,64 @@ class SwarmBoard:
         return text[:head_budget] + "\n\n... [middle board entries truncated for brevity] ...\n\n" + text[-tail_budget:]
 
 
-def extract_json_block(text: str) -> dict | None:
-    """Extract the first valid JSON object from fenced ```json blocks or raw text."""
-    if not text:
-        return None
-    for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE):
+def _loads_lenient_json(raw: str) -> dict | None:
+    """Parse JSON dict while tolerating common LLM trailing commas before } or ]."""
+    for attempt in (raw, re.sub(r",(\s*[}\]])", r"\1", raw)):
         try:
-            obj = json.loads(m.group(1))
+            obj = json.loads(attempt)
             if isinstance(obj, dict):
                 return obj
         except ValueError:
             pass
-    # Fallback: scan balanced brace candidates from outermost `{` ... `}`
-    starts = [i for i, ch in enumerate(text) if ch == "{"]
-    for st in starts:
-        depth = 0
-        in_str = False
-        esc = False
-        for end in range(st, len(text)):
-            ch = text[end]
-            if in_str:
-                if esc:
-                    esc = False
-                elif ch == "\\":
-                    esc = True
-                elif ch == '"':
-                    in_str = False
-            else:
-                if ch == '"':
-                    in_str = True
-                elif ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 0:
-                        try:
-                            obj = json.loads(text[st : end + 1])
-                            if isinstance(obj, dict):
-                                return obj
-                        except ValueError:
-                            pass
-                        break
     return None
+
+
+def extract_json_block(text: str) -> dict | None:
+    """Extract the best valid JSON object from fenced ```json blocks or raw text."""
+    if not text:
+        return None
+    candidates: list[dict] = []
+    for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE):
+        obj = _loads_lenient_json(m.group(1))
+        if obj is not None:
+            candidates.append(obj)
+
+    if not candidates:
+        # Fallback: scan balanced brace candidates from outermost `{` ... `}`
+        starts = [i for i, ch in enumerate(text) if ch == "{"]
+        for st in starts:
+            depth = 0
+            in_str = False
+            esc = False
+            for end in range(st, len(text)):
+                ch = text[end]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                else:
+                    if ch == '"':
+                        in_str = True
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            obj = _loads_lenient_json(text[st : end + 1])
+                            if obj is not None:
+                                candidates.append(obj)
+                            break
+
+    if not candidates:
+        return None
+    priority_keys = ("actions", "shards", "verdict", "mentions", "message", "finish")
+    for obj in candidates:
+        if any(k in obj for k in priority_keys):
+            return obj
+    return candidates[0]
 
 
 def _norm_rel_path(p: str) -> str:
