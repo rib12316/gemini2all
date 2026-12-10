@@ -767,6 +767,7 @@ def run_dynamic_swarm(
                 "}\n"
                 "```\n"
                 "AUTONOMY & QUALITY RULES:\n"
+                "- NEVER do deep file audits or spawn internal tools yourself — you are the outer Swarm Lead. Immediately emit `spawn` actions in JSON so specialists run in parallel across dual API keys and appear on the live board!\n"
                 "- You own the HOW. Dynamically recruit the exact specialists needed (e.g., explorers, coders, debugger, independent reviewer, verifier).\n"
                 "- Set `deep: true` ONLY for heavy multi-file exploration/implementation workers (unlocks ZCode native CreateWorkflow & background subagents).\n"
                 "- Set `worktree: true` when spawning multiple parallel writers (`mode: yolo`) if `worktree_available=true`.\n"
@@ -796,9 +797,14 @@ def run_dynamic_swarm(
                 emit_lock=emit_lock,
                 resume=coord_session_id,
                 attachments=attachments if coord_session_id is None else [],
+                disallowed_tools=["Agent", "Task", "CreateWorkflow"],
             )
             all_runs.append(c_res)
             event_count += 1
+            if not c_res.get("ok"):
+                board.post("coordinator", f"Coordinator turn failed: {c_res.get('stderr') or '(error)'}", kind="system")
+                live_log(f"[swarm-3.0] ⚠️ @coordinator (Round {coord_round}) 失败: {c_res.get('stderr')}")
+                break
             if c_res.get("sessionId"):
                 coord_session_id = c_res["sessionId"]
             board.record_usage(c_res.get("provider") or "", c_res.get("usage"))

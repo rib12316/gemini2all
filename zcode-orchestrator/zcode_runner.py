@@ -668,6 +668,7 @@ def run_once(
     workflow_mode: str | None = None,
     target: str | None = None,
     target_replace: bool = False,
+    disallowed_tools: list[str] | None = None,
 ) -> tuple[int, str, str, dict | None]:
     cfg_payload = build_personal_provider_config(
         providers=providers,
@@ -708,6 +709,8 @@ def run_once(
             cmd += ["--target", target]
         if target_replace:
             cmd += ["--target-replace"]
+        if disallowed_tools:
+            cmd += ["--disallowed-tools", *disallowed_tools]
         if resume:
             cmd += ["--resume", resume]
         elif cont:
@@ -1774,6 +1777,7 @@ def _swarm_call_agent(
     attachments: list[str] | None = None,
     workflow_mode: str | None = None,
     target: str | None = None,
+    disallowed_tools: list[str] | None = None,
 ) -> dict:
     worker_providers = rotate_providers(providers, worker_index, balance_keys=balance_keys)
     worker_tag = f"swarm:{role[:18]}"
@@ -1811,6 +1815,7 @@ def _swarm_call_agent(
                 emit_lock=emit_lock,
                 workflow_mode=workflow_mode,
                 target=target,
+                disallowed_tools=disallowed_tools,
             )
         except subprocess.TimeoutExpired:
             rc, stdout, stderr, parsed = 124, "", f"Execution timed out after {timeout}s", None
